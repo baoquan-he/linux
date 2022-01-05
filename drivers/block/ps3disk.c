@@ -414,7 +414,8 @@ static int ps3disk_probe(struct ps3_system_bus_device *_dev)
 	spin_lock_init(&priv->lock);
 
 	dev->bounce_size = BOUNCE_SIZE;
-	dev->bounce_buf = kmalloc(BOUNCE_SIZE, GFP_DMA);
+	dev->bounce_buf = (void *) __get_free_pages(GFP_DMA,
+			  get_order(BOUNCE_SIZE));
 	if (!dev->bounce_buf) {
 		error = -ENOMEM;
 		goto fail_free_priv;
@@ -479,7 +480,7 @@ fail_free_tag_set:
 fail_teardown:
 	ps3stor_teardown(dev);
 fail_free_bounce:
-	kfree(dev->bounce_buf);
+	free_pages((unsigned long)dev->bounce_buf, get_order(BOUNCE_SIZE));
 fail_free_priv:
 	kfree(priv);
 	ps3_system_bus_set_drvdata(_dev, NULL);
@@ -505,7 +506,7 @@ static void ps3disk_remove(struct ps3_system_bus_device *_dev)
 	dev_notice(&dev->sbd.core, "Synchronizing disk cache\n");
 	ps3disk_sync_cache(dev);
 	ps3stor_teardown(dev);
-	kfree(dev->bounce_buf);
+	free_pages((unsigned long)dev->bounce_buf, get_order(BOUNCE_SIZE));
 	kfree(priv);
 	ps3_system_bus_set_drvdata(_dev, NULL);
 }
