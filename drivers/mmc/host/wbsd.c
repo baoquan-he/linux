@@ -1370,8 +1370,9 @@ static void wbsd_request_dma(struct wbsd_host *host, int dma)
 	 * We need to allocate a special buffer in
 	 * order for ISA to be able to DMA to it.
 	 */
-	host->dma_buffer = kmalloc(WBSD_DMA_SIZE,
-		GFP_NOIO | GFP_DMA | __GFP_RETRY_MAYFAIL | __GFP_NOWARN);
+	host->dma_buffer = (void *) __get_free_pages(GFP_NOIO | GFP_DMA |
+			   __GFP_RETRY_MAYFAIL | __GFP_NOWARN,
+			   get_order(WBSD_DMA_SIZE));
 	if (!host->dma_buffer)
 		goto free;
 
@@ -1409,7 +1410,7 @@ unmap:
 	host->dma_addr = 0;
 
 kfree:
-	kfree(host->dma_buffer);
+	free_pages((unsigned long)host->dma_buf, get_order(WBSD_DMA_SIZE));
 	host->dma_buffer = NULL;
 
 free:
@@ -1428,7 +1429,8 @@ static void wbsd_release_dma(struct wbsd_host *host)
 	if (host->dma_buffer) {
 		dma_unmap_single(mmc_dev(host->mmc), host->dma_addr,
 			WBSD_DMA_SIZE, DMA_BIDIRECTIONAL);
-		kfree(host->dma_buffer);
+		free_pages((unsigned long)host->dma_buf,
+			   get_order(WBSD_DMA_SIZE));
 	}
 	if (host->dma >= 0)
 		free_dma(host->dma);
