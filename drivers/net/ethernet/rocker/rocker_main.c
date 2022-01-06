@@ -193,8 +193,8 @@ static int rocker_dma_test_offset(const struct rocker *rocker,
 	int i;
 	int err;
 
-	alloc = kzalloc(ROCKER_TEST_DMA_BUF_SIZE * 2 + offset,
-			GFP_KERNEL | GFP_DMA);
+	alloc = (void *) __get_free_pages(GFP_KERNEL | GFP_DMA,
+                          get_order(ROCKER_TEST_DMA_BUF_SIZE * 2 + offset));
 	if (!alloc)
 		return -ENOMEM;
 	buf = alloc + offset;
@@ -238,6 +238,8 @@ unmap:
 			 DMA_BIDIRECTIONAL);
 free_alloc:
 	kfree(alloc);
+	free_pages((unsigned long)alloc,
+		   get_order(ROCKER_TEST_DMA_BUF_SIZE * 2 + offset));
 
 	return err;
 }
@@ -500,7 +502,7 @@ static int rocker_dma_ring_bufs_alloc(const struct rocker *rocker,
 		dma_addr_t dma_handle;
 		char *buf;
 
-		buf = kzalloc(buf_size, GFP_KERNEL | GFP_DMA);
+		buf = (void *)__get_free_page(GFP_KERNEL | GFP_DMA);
 		if (!buf) {
 			err = -ENOMEM;
 			goto rollback;
@@ -530,7 +532,7 @@ rollback:
 		dma_unmap_single(&pdev->dev,
 				 dma_unmap_addr(desc_info, mapaddr),
 				 desc_info->data_size, direction);
-		kfree(desc_info->data);
+		free_page((unsigned long)desc_info->data);
 	}
 	return err;
 }
@@ -551,7 +553,7 @@ static void rocker_dma_ring_bufs_free(const struct rocker *rocker,
 		dma_unmap_single(&pdev->dev,
 				 dma_unmap_addr(desc_info, mapaddr),
 				 desc_info->data_size, direction);
-		kfree(desc_info->data);
+		free_page((unsigned long)desc_info->data);
 	}
 }
 
