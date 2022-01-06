@@ -1096,12 +1096,14 @@ static void gpmi_free_dma_buffer(struct gpmi_nand_data *this)
 {
 	struct device *dev = this->dev;
 	struct bch_geometry *geo = &this->bch_geometry;
+	struct mtd_info *mtd = nand_to_mtd(&this->nand);
 
 	if (this->auxiliary_virt && virt_addr_valid(this->auxiliary_virt))
 		dma_free_coherent(dev, geo->auxiliary_size,
 					this->auxiliary_virt,
 					this->auxiliary_phys);
-	kfree(this->data_buffer_dma);
+	free_pages((unsigned long)this->data_buffer_dma,
+		   get_order(mtd->writesize ?: PAGE_SIZE));
 	kfree(this->raw_buffer);
 
 	this->data_buffer_dma	= NULL;
@@ -1123,8 +1125,8 @@ static int gpmi_alloc_dma_buffer(struct gpmi_nand_data *this)
 	 *     buffer of the real NAND page size when the gpmi_alloc_dma_buffer
 	 *     is called after.
 	 */
-	this->data_buffer_dma = kzalloc(mtd->writesize ?: PAGE_SIZE,
-					GFP_DMA | GFP_KERNEL);
+	this->data_buffer_dma = (void *) __get_free_pages(GFP_KERNEL | GFP_DMA32,
+				get_order(mtd->writesize ?: PAGE_SIZE,));
 	if (this->data_buffer_dma == NULL)
 		goto error_alloc;
 
