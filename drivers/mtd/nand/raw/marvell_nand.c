@@ -2820,7 +2820,7 @@ static int marvell_nfc_init_dma(struct marvell_nfc *nfc)
 	 * for DMA transfers and then copy the desired amount of data to
 	 * the provided buffer.
 	 */
-	nfc->dma_buf = kmalloc(MAX_CHUNK_SIZE, GFP_KERNEL | GFP_DMA);
+	nfc->dma_buf = (void *)__get_free_page(GFP_KERNEL | GFP_DMA);
 	if (!nfc->dma_buf) {
 		ret = -ENOMEM;
 		goto release_channel;
@@ -2979,8 +2979,10 @@ static int marvell_nfc_probe(struct platform_device *pdev)
 	return 0;
 
 release_dma:
-	if (nfc->use_dma)
+	if (nfc->use_dma) {
 		dma_release_channel(nfc->dma_chan);
+		free_page((unsigned long)nfc->dma_buf);
+	}
 unprepare_reg_clk:
 	clk_disable_unprepare(nfc->reg_clk);
 unprepare_core_clk:
@@ -2998,6 +3000,7 @@ static int marvell_nfc_remove(struct platform_device *pdev)
 	if (nfc->use_dma) {
 		dmaengine_terminate_all(nfc->dma_chan);
 		dma_release_channel(nfc->dma_chan);
+		free_page((unsigned long)nfc->dma_buf);
 	}
 
 	clk_disable_unprepare(nfc->reg_clk);
