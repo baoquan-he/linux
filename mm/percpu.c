@@ -3052,8 +3052,7 @@ int __init pcpu_embed_first_chunk(size_t reserved_size, size_t dyn_size,
 		unsigned int cpu = NR_CPUS;
 		void *ptr;
 
-		for (i = 0; i < gi->nr_units && cpu == NR_CPUS; i++)
-			cpu = gi->cpu_map[i];
+		cpu = gi->cpu_map[0];
 		BUG_ON(cpu == NR_CPUS);
 
 		/* allocate space for the whole group */
@@ -3095,9 +3094,9 @@ int __init pcpu_embed_first_chunk(size_t reserved_size, size_t dyn_size,
 
 		for (i = 0; i < gi->nr_units; i++, ptr += ai->unit_size) {
 			if (gi->cpu_map[i] == NR_CPUS) {
-				/* unused unit, free whole */
-				pcpu_fc_free(ptr, ai->unit_size);
-				continue;
+				/* unused units, free them all*/
+				pcpu_fc_free(ptr, (gi->nr_units - i) * ai->unit_size);
+				break;
 			}
 			/* copy and return the unused part */
 			memcpy(ptr, __per_cpu_start, ai->static_size);
