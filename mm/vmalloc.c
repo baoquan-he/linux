@@ -5012,6 +5012,7 @@ pvm_determine_end_from_reverse(struct vmap_area **va, unsigned long align)
  * @offsets: array containing offset of each area
  * @sizes: array containing size of each area
  * @nr_vms: the number of areas to allocate
+ * @last_area: the area with the highest address
  * @align: alignment, all entries in @offsets and @sizes must be aligned to this
  * @gfp: allocation flags passed to the underlying memory allocator
  *
@@ -5034,37 +5035,19 @@ pvm_determine_end_from_reverse(struct vmap_area **va, unsigned long align)
  */
 struct vm_struct **pcpu_get_vm_areas(const unsigned long *offsets,
 				     const size_t *sizes, int nr_vms,
-				     size_t align, gfp_t gfp)
+				     unsigned int last_area, size_t align,
+				     gfp_t gfp)
 {
 	const unsigned long vmalloc_start = ALIGN(VMALLOC_START, align);
 	const unsigned long vmalloc_end = VMALLOC_END & ~(align - 1);
 	struct vmap_area **vas, *va;
 	struct vm_struct **vms;
-	int area, area2, last_area, term_area;
+	int area, term_area;
 	unsigned long base, start, size, end, last_end, orig_start, orig_end;
 	bool purged = false;
 
 	/* verify parameters and allocate data structures */
 	BUG_ON(offset_in_page(align) || !is_power_of_2(align));
-	for (last_area = 0, area = 0; area < nr_vms; area++) {
-		start = offsets[area];
-		end = start + sizes[area];
-
-		/* is everything aligned properly? */
-		BUG_ON(!IS_ALIGNED(offsets[area], align));
-		BUG_ON(!IS_ALIGNED(sizes[area], align));
-
-		/* detect the area with the highest address */
-		if (start > offsets[last_area])
-			last_area = area;
-
-		for (area2 = area + 1; area2 < nr_vms; area2++) {
-			unsigned long start2 = offsets[area2];
-			unsigned long end2 = start2 + sizes[area2];
-
-			BUG_ON(start2 < end && start < end2);
-		}
-	}
 	last_end = offsets[last_area] + sizes[last_area];
 
 	if (vmalloc_end - vmalloc_start < last_end) {

@@ -153,6 +153,7 @@ const unsigned long *pcpu_unit_offsets __ro_after_init;	/* cpu -> unit offset */
 static int pcpu_nr_groups __ro_after_init;
 static const unsigned long *pcpu_group_offsets __ro_after_init;
 static const size_t *pcpu_group_sizes __ro_after_init;
+static unsigned int pcpu_group_high __ro_after_init;
 
 /*
  * The first chunk which always exists.  Note that unlike other
@@ -3083,6 +3084,7 @@ int __init pcpu_embed_first_chunk(size_t reserved_size, size_t dyn_size,
 #endif
 	}
 
+	pcpu_group_high = highest_group;
 	/*
 	 * Copy data and free unused parts.  This should happen after all
 	 * allocations are complete; otherwise, we may end up with
