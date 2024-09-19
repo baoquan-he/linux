@@ -758,11 +758,7 @@ static struct kmem_cache *zswap_entry_cache;
 
 static struct zswap_entry *zswap_entry_cache_alloc(gfp_t gfp, int nid)
 {
-	struct zswap_entry *entry;
-	entry = kmem_cache_alloc_node(zswap_entry_cache, gfp, nid);
-	if (!entry)
-		return NULL;
-	return entry;
+	return kmem_cache_alloc_node(zswap_entry_cache, gfp, nid);
 }
 
 static void zswap_entry_cache_free(struct zswap_entry *entry)
