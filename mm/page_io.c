@@ -232,10 +232,12 @@ int swap_writeout(struct swap_io_ctx *ctx, struct folio *folio)
 		/*
 		 * The folio may have been stored in zswap before and dirtied
 		 * again while it stayed in the swap cache. Drop the old copy,
-		 * or zswap writeback would bring it back into the swap cache.
+		 * or zswap writeback would bring it back into the swap cache;
+		 * a physical slot range recorded for it is stale for the same reason.
 		 */
 		zswap_invalidate(swp_type(entry), swp_offset(entry),
 				 folio_nr_pages(folio));
+		xswap_backend_drop(entry, folio_order(folio));
 		goto out_unlock;
 	}
 
@@ -248,6 +250,8 @@ int swap_writeout(struct swap_io_ctx *ctx, struct folio *folio)
 
 	if (zswap_store(folio, ctx->may_enter_fs)) {
 		count_mthp_stat(folio_order(folio), MTHP_STAT_ZSWPOUT);
+		/* A slot range recorded by an earlier writeout is stale now. */
+		xswap_backend_drop(folio->swap, folio_order(folio));
 		goto out_unlock;
 	}
 

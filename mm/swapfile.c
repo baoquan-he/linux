@@ -4634,6 +4634,39 @@ swp_entry_t xswap_slot_backend(struct swap_cluster_info *ci, unsigned int slot)
 	return (swp_entry_t){ .val = xs[slot] };
 }
 
+/*
+ * A large xswap folio is read back as one IO only when the whole range is
+ * backed by one device, contiguously. Returns how many leading slots are.
+ */
+int xswap_check_backing(struct swap_cluster_info *ci, unsigned int off,
+			unsigned int nr)
+{
+	swp_entry_t first;
+	unsigned int i;
+
+	lockdep_assert_held(&ci->lock);
+	/* A folio's slots never straddle a cluster, or the walk runs off. */
+	if (off + nr > SWAPFILE_CLUSTER) {
+		VM_WARN_ON_ONCE(1);
+		nr = SWAPFILE_CLUSTER - off;
+	}
+
+	/* In zswap, which cannot load a large folio. */
+	if (!ci->xs_table || !ci->xs_table[off])
+		return 1;
+
+	first.val = ci->xs_table[off];
+	for (i = 1; i < nr; i++) {
+		swp_entry_t cur = { .val = ci->xs_table[off + i] };
+
+		if (swp_type(cur) != swp_type(first) ||
+		    swp_offset(cur) != swp_offset(first) + i)
+			break;
+	}
+
+	return i;
+}
+
 /* Cluster lock held. The mapped prefix only grows while the device exists. */
 static unsigned long *xswap_xs_table_locked(struct swap_cluster_info *ci,
 					    gfp_t gfp)
@@ -4798,6 +4831,36 @@ static void xswap_install_rmap(swp_entry_t phys, swp_entry_t entry)
 	}
 }
 
+/*
+ * The data of the range of 1 << @order slots at @entry has been replaced,
+ * by zswap or by the zero mark.  Drop the physical slot range recorded for it:
+ * otherwise its slots stay held until the xswap entry is freed, and a
+ * large folio can be read from a stale physical copy.
+ */
+void xswap_backend_drop(swp_entry_t entry, unsigned int order)
+{
+	struct swap_info_struct *si = __swap_entry_to_info(entry);
+	unsigned long nr = 1UL << order;
+	unsigned long off = swp_offset(entry);
+	unsigned int i;
+
+	if (!(si->flags & SWP_XSWAP))
+		return;
+
+	for (i = 0; i < nr; i++) {
+		struct swap_cluster_info *ci;
+		swp_entry_t old;
+
+		ci = swap_cluster_lock(si, off + i);
+		if (!ci)
+			continue;
+		old = xswap_slot_backend(ci, (off + i) % SWAPFILE_CLUSTER);
+		swap_cluster_unlock(ci);
+		if (old.val)
+			xswap_backend_free(swp_entry(si->type, off + i), old, 0);
+	}
+}
+
 /* Back the range of 1 << @order slots at @entry with contiguous physical slots. */
 swp_entry_t xswap_backend_alloc(swp_entry_t entry, unsigned int order,
 				bool may_enter_fs)
@@ -4814,18 +4877,7 @@ swp_entry_t xswap_backend_alloc(swp_entry_t entry, unsigned int order,
 	 * cache and is now written out again still records the old slot range.
 	 * Drop it before the new one replaces it.
 	 */
-	for (i = 0; i < nr; i++) {
-		struct swap_cluster_info *oci;
-		swp_entry_t old;
-
-		oci = swap_cluster_lock(si, off + i);
-		if (!oci)
-			continue;
-		old = xswap_slot_backend(oci, (off + i) % SWAPFILE_CLUSTER);
-		swap_cluster_unlock(oci);
-		if (old.val)
-			xswap_backend_free(swp_entry(si->type, off + i), old, 0);
-	}
+	xswap_backend_drop(entry, order);
 
 	/*
 	 * Get the xswap side ready before a physical slot exists, so the
@@ -5281,7 +5333,11 @@ static int xswap_create(int prio)
 
 	si->bdev = NULL;
 	si->swap_file = NULL;
-	si->flags |= SWP_XSWAP | SWP_SOLIDSTATE;
+	/*
+	 * Reads are served from zswap, so no readahead. Only a synchronous
+	 * device can swap a large folio back in as a unit.
+	 */
+	si->flags |= SWP_XSWAP | SWP_SOLIDSTATE | SWP_SYNCHRONOUS_IO;
 	si->max = maxpages;
 	si->pages = maxpages - 1;
 	/*
