@@ -1169,8 +1169,10 @@ static bool __swap_cluster_alloc_entries(struct swap_info_struct *si,
 	 * Such swap slots starts with count == 0 and will be increased
 	 * upon folio unmap.
 	 *
-	 * Else, it's a exclusive order 0 allocation for hibernation.
-	 * The slot carries no swap count and is freed by offset.
+	 * Else, it's an exclusive order 0 allocation for a slot that has
+	 * no folio of its own: hibernation, and the physical slot that
+	 * backs an xswap entry.  The slot carries no swap count and is
+	 * freed by its owner.
 	 */
 	if (likely(folio)) {
 		order = folio_order(folio);
@@ -1178,16 +1180,12 @@ static bool __swap_cluster_alloc_entries(struct swap_info_struct *si,
 		swap_cluster_assert_empty(ci, ci_off, nr_pages, false);
 		__swap_cache_add_folio(ci, folio, swp_entry(si->type,
 							    ci_off + cluster_offset(si, ci)));
-	} else if (IS_ENABLED(CONFIG_HIBERNATION)) {
+	} else {
 		order = 0;
 		nr_pages = 1;
 		swap_cluster_assert_empty(ci, ci_off, 1, false);
-		/* Exclusively owned by hibernation, must never enter the swap cache */
+		/* Owned by hibernation or the xswap backend; never cached. */
 		__swap_table_set(ci, ci_off, SWP_TB_HIB);
-	} else {
-		/* Allocation without folio is only possible with hibernation */
-		WARN_ON_ONCE(1);
-		return false;
 	}
 
 	/*
@@ -1402,11 +1400,12 @@ static unsigned long cluster_alloc_swap_entry(struct swap_info_struct *si,
 
 new_cluster:
 	/*
-	 * A no_cache allocation cannot keep a per-CPU cluster, so pack it
-	 * into a cluster already in use and leave the free ones to
-	 * allocations that can use a whole one.
+	 * A slot with no folio packs into a cluster already in use: a free
+	 * cluster is the only thing a large order can allocate from.
+	 * nonfull_clusters is not pulled forward: free vs nonfull is
+	 * swap_prefer_free_cluster()'s choice for every allocation.
 	 */
-	if (no_cache && order < PMD_ORDER) {
+	if ((!folio || no_cache) && order < PMD_ORDER) {
 		found = alloc_swap_scan_list(si, &si->frag_clusters[order],
 					     folio, false, no_cache);
 		if (found)
