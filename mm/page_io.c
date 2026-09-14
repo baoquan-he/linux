@@ -481,8 +481,26 @@ static bool swap_read_folio_zeromap(struct folio *folio)
 void swap_read_folio(struct swap_io_ctx *ctx, struct folio *folio)
 {
 	struct swap_info_struct *sis = __swap_entry_to_info(folio->swap);
-	bool synchronous = sis->flags & SWP_SYNCHRONOUS_IO;
+	swp_entry_t entry = folio->swap;
+	swp_entry_t phys = {};
+	bool synchronous;
 	bool workingset = folio_test_workingset(folio);
+
+	/* Resolved here: the batch and submit mode precede zswap_load(). */
+	if (unlikely(sis->flags & SWP_XSWAP)) {
+		struct swap_cluster_info *ci;
+		unsigned long offset = swp_offset(folio->swap);
+
+		ci = __swap_offset_to_cluster(sis, offset);
+		if (ci) {
+			spin_lock(&ci->lock);
+			phys = xswap_slot_backend(ci, offset % SWAPFILE_CLUSTER);
+			spin_unlock(&ci->lock);
+		}
+		if (phys.val)
+			entry = phys;
+	}
+	synchronous = __swap_entry_to_info(entry)->flags & SWP_SYNCHRONOUS_IO;
 
 	VM_BUG_ON_FOLIO(!folio_test_swapcache(folio) && !synchronous, folio);
 	VM_BUG_ON_FOLIO(!folio_test_locked(folio), folio);
@@ -493,7 +511,7 @@ void swap_read_folio(struct swap_io_ctx *ctx, struct folio *folio)
 	 * window opens, so that each batch is billed for its own read
 	 * rather than for the next folio's lookup and decompression.
 	 */
-	if (ctx->sio && !swap_can_merge(ctx, folio, folio->swap, READ))
+	if (ctx->sio && !swap_can_merge(ctx, folio, entry, READ))
 		swap_read_submit(ctx);
 
 	/*
@@ -522,8 +540,12 @@ void swap_read_folio(struct swap_io_ctx *ctx, struct folio *folio)
 	if (zswap_load(folio) != -ENOENT)
 		return;
 
-	if (unlikely(sis->flags & SWP_XSWAP)) {
-		/* An xswap entry only lives in zswap: zswap_load() must hit. */
+	if (unlikely(sis->flags & SWP_XSWAP) && !phys.val) {
+		/*
+		 * Neither zswap nor a physical slot has it. No
+		 * folio_mark_uptodate(), so do_swap_page() sees this as a
+		 * failed read and SIGBUSes silently.
+		 */
 		WARN_ON_ONCE(1);
 		folio_unlock(folio);
 		return;
@@ -531,7 +553,7 @@ void swap_read_folio(struct swap_io_ctx *ctx, struct folio *folio)
 
 	/* We have to read from slower devices. Increase zswap protection. */
 	zswap_folio_swapin(folio);
-	swap_add_folio(ctx, folio, folio->swap, READ);
+	swap_add_folio(ctx, folio, entry, READ);
 
 	/*
 	 * Synchronous devices do the whole read at submission time, submit
