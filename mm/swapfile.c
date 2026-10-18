@@ -63,6 +63,9 @@
 /* File-less, so /proc/swaps shows this name; swapoff -a passes it back. */
 #define XSWAP_NAME	"xswap"
 
+static void swap_backend_table_free(struct swap_info_struct *si,
+				    struct swap_cluster_info *ci);
+
 #ifdef CONFIG_XSWAP
 /*
  * Clusters mapped per grow: one page worth of cluster_info, so the
@@ -93,8 +96,6 @@ static void xswap_free_phys_slot(struct swap_info_struct *si,
 static void xswap_release_slot_backend(struct swap_info_struct *si,
 				       struct swap_cluster_info *ci,
 				       unsigned int slot);
-static void xswap_free_xs_table(struct swap_info_struct *si,
-				struct swap_cluster_info *ci);
 static void xswap_mark_cache_only(struct swap_info_struct *si,
 				  struct swap_cluster_info *ci,
 				  unsigned int slot);
@@ -834,14 +835,11 @@ static void swap_cluster_schedule_discard(struct swap_info_struct *si,
 static void __free_cluster(struct swap_info_struct *si, struct swap_cluster_info *ci)
 {
 	swap_cluster_assert_empty(ci, 0, SWAPFILE_CLUSTER, false);
-#ifdef CONFIG_XSWAP
 	/*
 	 * An empty cluster can still hold records. Give them back first:
 	 * swap_cluster_free_table() frees the table the owner ID comes from.
 	 */
-	if (si->flags & SWP_XSWAP)
-		xswap_free_xs_table(si, ci);
-#endif
+	swap_backend_table_free(si, ci);
 	swap_cluster_free_table(ci);
 	move_cluster(si, ci, &si->free_clusters, CLUSTER_FLAG_FREE);
 	ci->order = 0;
@@ -2000,7 +1998,7 @@ static void swap_put_entries_cluster(struct swap_info_struct *si,
 			/* count will be 0 after put, slot can be reclaimed */
 			need_reclaim = true;
 #ifdef CONFIG_XSWAP
-			if (ci->xs_table)
+			if (ci->backend_table)
 				xswap_mark_cache_only(si, ci, ci_off);
 #endif
 		}
@@ -2110,7 +2108,7 @@ restart:
 		}
 	} while (++ci_off < ci_end);
 #ifdef CONFIG_XSWAP
-	if (ci->xs_table)
+	if (ci->backend_table)
 		xswap_clear_cache_only(si, ci, ci_start, nr);
 #endif
 	swap_cluster_unlock(ci);
@@ -2468,7 +2466,7 @@ void __swap_cluster_free_entries(struct swap_info_struct *si,
 			   (!swp_tb_is_shadow(old_tb) || __swp_tb_get_count(old_tb) > 1));
 
 #ifdef CONFIG_XSWAP
-		if (ci->xs_table && ci->xs_table[ci_off])
+		if (ci->backend_table && ci->backend_table[ci_off])
 			xswap_release_slot_backend(si, ci, ci_off);
 #endif
 
@@ -3486,9 +3484,9 @@ static void xswap_release_slot_backend(struct swap_info_struct *si,
 	swp_entry_t entry = swp_entry(si->type, cluster_offset(si, ci) + slot);
 	struct swap_info_struct *psi;
 	unsigned short id = xswap_entry_id(ci, slot);
-	swp_entry_t phys = { .val = ci->xs_table[slot] };
+	swp_entry_t phys = { .val = ci->backend_table[slot] };
 
-	WRITE_ONCE(ci->xs_table[slot], 0);
+	WRITE_ONCE(ci->backend_table[slot], 0);
 
 	psi = swap_type_to_info(swp_type(phys));
 	if (psi)
@@ -3517,7 +3515,7 @@ static void xswap_mark_cache_only(struct swap_info_struct *si,
 {
 	struct swap_cluster_info *pci;
 	swp_entry_t xentry = swp_entry(si->type, cluster_offset(si, ci) + slot);
-	swp_entry_t phys = { .val = READ_ONCE(ci->xs_table[slot]) };
+	swp_entry_t phys = { .val = READ_ONCE(ci->backend_table[slot]) };
 	unsigned long swp_tb;
 
 	if (!phys.val)
@@ -3551,7 +3549,7 @@ static void xswap_clear_cache_only(struct swap_info_struct *si,
 		xswp_tb = __swap_table_get(ci, slot);
 		if (!swp_tb_is_folio(xswp_tb) || swp_tb_get_count(xswp_tb) != 1)
 			continue;
-		phys.val = READ_ONCE(ci->xs_table[slot]);
+		phys.val = READ_ONCE(ci->backend_table[slot]);
 		if (!phys.val)
 			continue;
 		pci = __swap_entry_to_cluster(phys);
@@ -3743,7 +3741,7 @@ static int xswap_unuse_rmap(struct swap_info_struct *si, unsigned long offset)
 
 			if (xswap_slot_backend(xci, slot).val == phys.val) {
 				id = xswap_entry_id(xci, slot);
-				WRITE_ONCE(xci->xs_table[slot], 0);
+				WRITE_ONCE(xci->backend_table[slot], 0);
 				if (id && !mem_cgroup_swap_memsw_accounted())
 					mem_cgroup_swap_uncharge(id, 1);
 			}
@@ -4113,7 +4111,7 @@ static void free_swap_cluster_info(struct swap_info_struct *si)
 		for (i = 0; i < nr_mapped; i++) {
 			ci = &cluster_info[i];
 			spin_lock(&ci->lock);
-			xswap_free_xs_table(si, ci);
+			swap_backend_table_free(si, ci);
 			if (cluster_table_is_alloced(ci)) {
 				swap_cluster_assert_empty(ci, 0, SWAPFILE_CLUSTER, true);
 				swap_cluster_free_table(ci);
@@ -4134,6 +4132,7 @@ static void free_swap_cluster_info(struct swap_info_struct *si)
 		ci = cluster_info + i;
 		/* Cluster with bad marks count will have a remaining table */
 		spin_lock(&ci->lock);
+		swap_backend_table_free(si, ci);
 		if (cluster_table_is_alloced(ci)) {
 			swap_cluster_assert_empty(ci, 0, SWAPFILE_CLUSTER, true);
 			swap_cluster_free_table(ci);
@@ -4686,6 +4685,35 @@ static unsigned long read_swap_header(struct swap_info_struct *si,
 	return maxpages;
 }
 
+/*
+ * Drop the table of a cluster that is going away. A recorded backend is
+ * given back first, or its physical slot and reverse mapping would leak.
+ * Caller holds ci->lock.
+ */
+static void swap_backend_table_free(struct swap_info_struct *si,
+				    struct swap_cluster_info *ci)
+{
+	unsigned long *tbl = ci->backend_table;
+	unsigned int slot;
+
+	if (!tbl)
+		return;
+
+	for (slot = 0; slot < SWAPFILE_CLUSTER; slot++) {
+		unsigned long val = READ_ONCE(tbl[slot]);
+
+#ifdef CONFIG_XSWAP
+		if (val)
+			xswap_release_slot_backend(si, ci, slot);
+#else
+		VM_WARN_ON_ONCE(val);
+#endif
+	}
+
+	WRITE_ONCE(ci->backend_table, NULL);
+	kfree(tbl);
+}
+
 #ifdef CONFIG_XSWAP
 /*
  * Link the new clusters and publish the larger range in one si->lock
@@ -4720,7 +4748,7 @@ static void xswap_publish_clusters(struct swap_info_struct *si,
 /* The physical slot backing @slot, or zero. */
 swp_entry_t xswap_slot_backend(struct swap_cluster_info *ci, unsigned int slot)
 {
-	unsigned long *xs = READ_ONCE(ci->xs_table);
+	unsigned long *xs = READ_ONCE(ci->backend_table);
 
 	if (!xs || !xs[slot])
 		return (swp_entry_t){};
@@ -4746,12 +4774,12 @@ int xswap_check_backing(struct swap_cluster_info *ci, unsigned int off,
 	}
 
 	/* In zswap, which cannot load a large folio. */
-	if (!ci->xs_table || !ci->xs_table[off])
+	if (!ci->backend_table || !ci->backend_table[off])
 		return 1;
 
-	first.val = ci->xs_table[off];
+	first.val = ci->backend_table[off];
 	for (i = 1; i < nr; i++) {
-		swp_entry_t cur = { .val = ci->xs_table[off + i] };
+		swp_entry_t cur = { .val = ci->backend_table[off + i] };
 
 		if (swp_type(cur) != swp_type(first) ||
 		    swp_offset(cur) != swp_offset(first) + i)
@@ -4762,18 +4790,26 @@ int xswap_check_backing(struct swap_cluster_info *ci, unsigned int off,
 }
 
 /* Cluster lock held. The mapped prefix only grows while the device exists. */
-static unsigned long *xswap_xs_table_locked(struct swap_cluster_info *ci,
+static unsigned long *xswap_backend_table_locked(struct swap_cluster_info *ci,
 					    gfp_t gfp)
 {
-	unsigned long *xs = ci->xs_table;
+	unsigned long *xs = ci->backend_table;
 
 	if (xs)
 		return xs;
 
 	/* The owning entry is pinned, so the cluster survives the relock. */
 	if (gfp & __GFP_DIRECT_RECLAIM) {
+		unsigned int noreclaim_flags;
+
 		spin_unlock(&ci->lock);
+		/*
+		 * The folio being stored is locked.  Do not recurse into
+		 * reclaim, which could wait for that folio.
+		 */
+		noreclaim_flags = memalloc_noreclaim_save();
 		xs = kcalloc(SWAPFILE_CLUSTER, sizeof(*xs), gfp);
+		memalloc_noreclaim_restore(noreclaim_flags);
 		spin_lock(&ci->lock);
 	} else {
 		xs = kcalloc(SWAPFILE_CLUSTER, sizeof(*xs), gfp);
@@ -4781,9 +4817,9 @@ static unsigned long *xswap_xs_table_locked(struct swap_cluster_info *ci,
 
 	if (!xs)
 		return NULL;
-	if (cmpxchg(&ci->xs_table, NULL, xs)) {
+	if (cmpxchg(&ci->backend_table, NULL, xs)) {
 		kfree(xs);
-		xs = ci->xs_table;
+		xs = ci->backend_table;
 	}
 	return xs;
 }
@@ -4794,37 +4830,13 @@ static unsigned long *xswap_xs_table_locked(struct swap_cluster_info *ci,
 static bool xswap_slot_set_backend(struct swap_cluster_info *ci,
 				   unsigned int slot, swp_entry_t phys)
 {
-	unsigned long *xs = xswap_xs_table_locked(ci, GFP_KERNEL | __GFP_HIGH |
+	unsigned long *xs = xswap_backend_table_locked(ci, GFP_KERNEL | __GFP_HIGH |
 						  __GFP_NOMEMALLOC);
 
 	if (!xs)
 		return false;
 	WRITE_ONCE(xs[slot], phys.val);
 	return true;
-}
-
-/*
- * Drop the table of cluster @idx and every backend it still records. The
- * cluster is going away, so nothing else will: the physical slots would stay
- * allocated and their reverse mappings would keep pointing at an xswap entry
- * whose cluster_info is about to be unmapped. Caller holds ci->lock.
- */
-static void xswap_free_xs_table(struct swap_info_struct *si,
-				struct swap_cluster_info *ci)
-{
-	unsigned long *xs = ci->xs_table;
-	unsigned int slot;
-
-	if (!xs)
-		return;
-
-	for (slot = 0; slot < SWAPFILE_CLUSTER; slot++) {
-		if (xs[slot])
-			xswap_release_slot_backend(si, ci, slot);
-	}
-
-	kfree(xs);
-	ci->xs_table = NULL;
 }
 
 /* A range of 1 << @order slots, no folio attached. */
@@ -4981,7 +4993,7 @@ swp_entry_t xswap_backend_alloc(swp_entry_t entry, unsigned int order,
 	ci = swap_cluster_lock(si, off);
 	if (!ci)
 		return (swp_entry_t){};
-	if (!xswap_xs_table_locked(ci, GFP_KERNEL | __GFP_HIGH | __GFP_NOMEMALLOC)) {
+	if (!xswap_backend_table_locked(ci, GFP_KERNEL | __GFP_HIGH | __GFP_NOMEMALLOC)) {
 		swap_cluster_unlock(ci);
 		return (swp_entry_t){};
 	}
@@ -5066,7 +5078,7 @@ static void __xswap_backend_unlink(swp_entry_t entry, swp_entry_t phys,
 		ci = swap_cluster_lock(si, off + i);
 		if (ci) {
 			unsigned int slot = (off + i) % SWAPFILE_CLUSTER;
-			unsigned long *xs = ci->xs_table;
+			unsigned long *xs = ci->backend_table;
 
 			if (xs && xs[slot] == phys.val + i) {
 				unsigned short id = xswap_entry_id(ci, slot);
