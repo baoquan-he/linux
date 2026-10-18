@@ -63,6 +63,38 @@
 /* File-less, so /proc/swaps shows this name; swapoff -a passes it back. */
 #define XSWAP_NAME	"xswap"
 
+/*
+ * The backend table holds one word per slot:
+ *
+ *   0          - no backend
+ *   entry << 1 - physical backend swap entry (bit 0 clear)
+ *   ptr | 1    - zswap entry pointer (bit 0 set)
+ *
+ * A zswap entry comes from a slab cache, so it is aligned to at least
+ * sizeof(void *): bit 0 is free for the tag.  Only that bit is touched:
+ * the rest of the pointer, including any PAC/MTE tag, is kept as is.
+ *
+ * This is not the swap table: a word here must never be handed to the
+ * swp_tb_* helpers, and the shifted entry is not a swp_entry_t until it
+ * goes through swap_backend_decode_phys().
+ */
+static inline unsigned long swap_backend_encode_phys(swp_entry_t entry)
+{
+	/* The shift needs the top bit free.  swp_entry() leaves it clear. */
+	VM_WARN_ON_ONCE(entry.val & (1UL << (BITS_PER_LONG - 1)));
+	return entry.val << 1;
+}
+
+static inline swp_entry_t swap_backend_decode_phys(unsigned long val)
+{
+	return (swp_entry_t){ .val = val >> 1 };
+}
+
+static inline bool swap_backend_is_zswap(unsigned long val)
+{
+	return val & 1UL;
+}
+
 static void swap_backend_table_free(struct swap_info_struct *si,
 				    struct swap_cluster_info *ci);
 
@@ -3484,8 +3516,18 @@ static void xswap_release_slot_backend(struct swap_info_struct *si,
 	swp_entry_t entry = swp_entry(si->type, cluster_offset(si, ci) + slot);
 	struct swap_info_struct *psi;
 	unsigned short id = xswap_entry_id(ci, slot);
-	swp_entry_t phys = { .val = ci->backend_table[slot] };
+	unsigned long val = READ_ONCE(ci->backend_table[slot]);
+	swp_entry_t phys;
 
+	/*
+	 * Still in zswap: zswap_invalidate() drops the entry once the slot
+	 * is released, and this pointer must not be taken for a physical
+	 * slot here.
+	 */
+	if (!val || swap_backend_is_zswap(val))
+		return;
+
+	phys = swap_backend_decode_phys(val);
 	WRITE_ONCE(ci->backend_table[slot], 0);
 
 	psi = swap_type_to_info(swp_type(phys));
@@ -3515,11 +3557,13 @@ static void xswap_mark_cache_only(struct swap_info_struct *si,
 {
 	struct swap_cluster_info *pci;
 	swp_entry_t xentry = swp_entry(si->type, cluster_offset(si, ci) + slot);
-	swp_entry_t phys = { .val = READ_ONCE(ci->backend_table[slot]) };
+	unsigned long val = READ_ONCE(ci->backend_table[slot]);
 	unsigned long swp_tb;
+	swp_entry_t phys;
 
-	if (!phys.val)
+	if (!val || swap_backend_is_zswap(val))
 		return;			/* still in zswap, no backend */
+	phys = swap_backend_decode_phys(val);
 	pci = __swap_entry_to_cluster(phys);
 	spin_lock(&pci->lock);
 	swp_tb = __swap_table_get(pci, swp_cluster_offset(phys));
@@ -3543,15 +3587,16 @@ static void xswap_clear_cache_only(struct swap_info_struct *si,
 		struct swap_cluster_info *pci;
 		swp_entry_t xentry = swp_entry(si->type,
 					       cluster_offset(si, ci) + slot);
-		unsigned long xswp_tb, pswp_tb;
+		unsigned long xswp_tb, pswp_tb, val;
 		swp_entry_t phys;
 
 		xswp_tb = __swap_table_get(ci, slot);
 		if (!swp_tb_is_folio(xswp_tb) || swp_tb_get_count(xswp_tb) != 1)
 			continue;
-		phys.val = READ_ONCE(ci->backend_table[slot]);
-		if (!phys.val)
+		val = READ_ONCE(ci->backend_table[slot]);
+		if (!val || swap_backend_is_zswap(val))
 			continue;
+		phys = swap_backend_decode_phys(val);
 		pci = __swap_entry_to_cluster(phys);
 		spin_lock(&pci->lock);
 		pswp_tb = __swap_table_get(pci, swp_cluster_offset(phys));
@@ -4702,8 +4747,9 @@ static void swap_backend_table_free(struct swap_info_struct *si,
 	for (slot = 0; slot < SWAPFILE_CLUSTER; slot++) {
 		unsigned long val = READ_ONCE(tbl[slot]);
 
+		VM_WARN_ON_ONCE(swap_backend_is_zswap(val));
 #ifdef CONFIG_XSWAP
-		if (val)
+		if (val && !swap_backend_is_zswap(val))
 			xswap_release_slot_backend(si, ci, slot);
 #else
 		VM_WARN_ON_ONCE(val);
@@ -4748,12 +4794,17 @@ static void xswap_publish_clusters(struct swap_info_struct *si,
 /* The physical slot backing @slot, or zero. */
 swp_entry_t xswap_slot_backend(struct swap_cluster_info *ci, unsigned int slot)
 {
-	unsigned long *xs = READ_ONCE(ci->backend_table);
+	unsigned long *tbl = READ_ONCE(ci->backend_table);
+	unsigned long val;
 
-	if (!xs || !xs[slot])
+	if (!tbl)
 		return (swp_entry_t){};
 
-	return (swp_entry_t){ .val = xs[slot] };
+	val = READ_ONCE(tbl[slot]);
+	if (!val || swap_backend_is_zswap(val))
+		return (swp_entry_t){};
+
+	return swap_backend_decode_phys(val);
 }
 
 /*
@@ -4763,6 +4814,7 @@ swp_entry_t xswap_slot_backend(struct swap_cluster_info *ci, unsigned int slot)
 int xswap_check_backing(struct swap_cluster_info *ci, unsigned int off,
 			unsigned int nr)
 {
+	unsigned long val;
 	swp_entry_t first;
 	unsigned int i;
 
@@ -4774,13 +4826,20 @@ int xswap_check_backing(struct swap_cluster_info *ci, unsigned int off,
 	}
 
 	/* In zswap, which cannot load a large folio. */
-	if (!ci->backend_table || !ci->backend_table[off])
+	if (!ci->backend_table)
 		return 1;
+	val = READ_ONCE(ci->backend_table[off]);
+	if (!val || swap_backend_is_zswap(val))
+		return 1;
+	first = swap_backend_decode_phys(val);
 
-	first.val = ci->backend_table[off];
 	for (i = 1; i < nr; i++) {
-		swp_entry_t cur = { .val = ci->backend_table[off + i] };
+		swp_entry_t cur;
 
+		val = READ_ONCE(ci->backend_table[off + i]);
+		if (!val || swap_backend_is_zswap(val))
+			break;
+		cur = swap_backend_decode_phys(val);
 		if (swp_type(cur) != swp_type(first) ||
 		    swp_offset(cur) != swp_offset(first) + i)
 			break;
@@ -4835,7 +4894,7 @@ static bool xswap_slot_set_backend(struct swap_cluster_info *ci,
 
 	if (!xs)
 		return false;
-	WRITE_ONCE(xs[slot], phys.val);
+	WRITE_ONCE(xs[slot], swap_backend_encode_phys(phys));
 	return true;
 }
 
@@ -5078,12 +5137,13 @@ static void __xswap_backend_unlink(swp_entry_t entry, swp_entry_t phys,
 		ci = swap_cluster_lock(si, off + i);
 		if (ci) {
 			unsigned int slot = (off + i) % SWAPFILE_CLUSTER;
-			unsigned long *xs = ci->backend_table;
+			unsigned long *tbl = ci->backend_table;
 
-			if (xs && xs[slot] == phys.val + i) {
+			if (tbl && tbl[slot] == swap_backend_encode_phys(
+					swp_entry(swp_type(phys), poff + i))) {
 				unsigned short id = xswap_entry_id(ci, slot);
 
-				WRITE_ONCE(xs[slot], 0);
+				WRITE_ONCE(tbl[slot], 0);
 				if (id && !mem_cgroup_swap_memsw_accounted())
 					mem_cgroup_swap_uncharge(id, 1);
 			}
