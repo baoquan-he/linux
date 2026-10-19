@@ -226,6 +226,11 @@ static inline void swap_cluster_unlock_irq(struct swap_cluster_info *ci)
 
 extern int swap_retry_table_alloc(swp_entry_t entry, gfp_t gfp);
 
+void *swap_backend_get(swp_entry_t entry);
+void *swap_backend_set(swp_entry_t entry, void *handle);
+void *swap_backend_erase(swp_entry_t entry);
+bool swap_backend_present(swp_entry_t entry, unsigned int nr);
+
 /*
  * Below are the core routines for doing swap for a folio.
  * All helpers requires the folio to be locked, and a locked folio
