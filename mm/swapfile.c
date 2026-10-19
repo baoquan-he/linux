@@ -4376,7 +4376,6 @@ static int __swapoff(struct swap_info_struct *p)
 	spin_unlock(&p->lock);
 	spin_unlock(&swap_lock);
 	arch_swap_invalidate_area(p->type);
-	zswap_swapoff(p->type);
 	mutex_unlock(&swapon_mutex);
 	kfree(p->global_cluster);
 	p->global_cluster = NULL;
@@ -5141,6 +5140,14 @@ void xswap_backend_drop(swp_entry_t entry, unsigned int order)
 		ci = swap_cluster_lock(si, off + i);
 		if (!ci)
 			continue;
+		/*
+		 * A fresh cluster has no table yet, and therefore no old slot range
+		 * to drop.
+		 */
+		if (!ci->backend_table) {
+			swap_cluster_unlock(ci);
+			continue;
+		}
 		old = xswap_slot_backend(ci, (off + i) % SWAPFILE_CLUSTER);
 		swap_cluster_unlock(ci);
 		if (old.val)
@@ -5678,10 +5685,6 @@ static int xswap_create(int prio)
 	if (error)
 		goto bad_swap;
 
-	error = zswap_swapon(si->type, si->max);
-	if (error)
-		goto bad_swap;
-
 	mutex_lock(&swapon_mutex);
 	xswap_debugfs_add(si);
 	si->prio = prio;
@@ -5952,10 +5955,6 @@ SYSCALL_DEFINE2(swapon, const char __user *, specialfile, int, swap_flags)
 		}
 	}
 
-	error = zswap_swapon(si->type, maxpages);
-	if (error)
-		goto bad_swap_unlock_inode;
-
 	/*
 	 * Flush any pending IO and dirty mappings before we start using this
 	 * swap device.
@@ -5964,7 +5963,7 @@ SYSCALL_DEFINE2(swapon, const char __user *, specialfile, int, swap_flags)
 	error = inode_drain_writes(inode);
 	if (error) {
 		inode->i_flags &= ~S_SWAPFILE;
-		goto free_swap_zswap;
+		goto bad_swap_unlock_inode;
 	}
 
 	mutex_lock(&swapon_mutex);
@@ -5998,8 +5997,6 @@ SYSCALL_DEFINE2(swapon, const char __user *, specialfile, int, swap_flags)
 
 	error = 0;
 	goto out;
-free_swap_zswap:
-	zswap_swapoff(si->type);
 bad_swap_unlock_inode:
 	inode_unlock(inode);
 bad_swap:

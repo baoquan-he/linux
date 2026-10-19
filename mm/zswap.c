@@ -158,10 +158,10 @@ struct crypto_acomp_ctx {
 };
 
 /*
- * The lock ordering is zswap_tree.lock -> zswap_pool.lru_lock.
- * The only case where lru_lock is not acquired while holding tree.lock is
- * when a zswap_entry is taken off the lru for writeback, in that case it
- * needs to be verified that it's still valid in the tree.
+ * The lock ordering is swap cluster lock -> zswap_pool.lru_lock.
+ * The only case where lru_lock is not acquired while holding the cluster
+ * lock is when a zswap_entry is taken off the lru for writeback, in that
+ * case it needs to be verified that it is still recorded in the slot.
  */
 struct zswap_pool {
 	struct zs_pool *zs_pool;
@@ -199,7 +199,7 @@ static struct shrinker *zswap_shrinker;
  * This structure contains the metadata for tracking a single compressed
  * page within zswap.
  *
- * swpentry - associated swap entry, the offset indexes into the xarray
+ * swpentry - associated swap entry, the slot's backend record points here
  * length - the length in bytes of the compressed page data.  Needed during
  *          decompression.
  * referenced - true if the entry recently entered the zswap pool. Unset by the
@@ -231,9 +231,6 @@ static struct zswap_pool *zswap_entry_pool(struct zswap_entry *entry)
 	return xa_load(&zswap_pools, entry->pool_idx);
 }
 
-static struct xarray *zswap_trees[MAX_SWAPFILES];
-static unsigned int nr_zswap_trees[MAX_SWAPFILES];
-
 /* pool counter to provide unique names to zsmalloc */
 static atomic_t zswap_pools_count = ATOMIC_INIT(0);
 
@@ -254,20 +251,6 @@ static bool zswap_has_pool;
 /*********************************
 * helpers and fwd declarations
 **********************************/
-
-/* One swap address space for each 64M swap space */
-#define ZSWAP_ADDRESS_SPACE_SHIFT 14
-#define ZSWAP_ADDRESS_SPACE_PAGES (1 << ZSWAP_ADDRESS_SPACE_SHIFT)
-
-static inline struct xarray *zswap_tree(int type, pgoff_t offset)
-{
-	return &zswap_trees[type][offset >> ZSWAP_ADDRESS_SPACE_SHIFT];
-}
-
-static inline struct xarray *swap_zswap_tree(swp_entry_t swp)
-{
-	return zswap_tree(swp_type(swp), swp_offset(swp));
-}
 
 #define zswap_pool_debug(msg, p)			\
 	pr_debug("%s pool %s\n", msg, (p)->tfm_name)
@@ -1089,8 +1072,6 @@ static int zswap_writeback_entry(struct swap_io_ctx *ctx,
 				 struct zswap_entry *entry,
 				 swp_entry_t swpentry, bool may_enter_fs)
 {
-	struct xarray *tree;
-	pgoff_t offset = swp_offset(swpentry);
 	struct folio *folio;
 	struct mempolicy *mpol;
 	struct swap_info_struct *si;
@@ -1147,14 +1128,13 @@ static int zswap_writeback_entry(struct swap_io_ctx *ctx,
 	/*
 	 * folio is locked, and the swapcache is now secured against
 	 * concurrent swapping to and from the slot, and concurrent
-	 * swapoff so we can safely dereference the zswap tree here.
+	 * swapoff so we can safely dereference the backend table here.
 	 * Verify that the swap entry hasn't been invalidated and recycled
 	 * behind our backs, to avoid overwriting a new swap folio with
 	 * old compressed data. Only when this is successful can the entry
 	 * be dereferenced.
 	 */
-	tree = swap_zswap_tree(swpentry);
-	if (entry != xa_load(tree, offset)) {
+	if (entry != swap_backend_get(swpentry)) {
 		ret = -ENOMEM;
 		goto err;
 	}
@@ -1173,7 +1153,11 @@ static int zswap_writeback_entry(struct swap_io_ctx *ctx,
 		goto err;
 	}
 
-	xa_erase(tree, offset);
+	/*
+	 * On an xswap device the physical slot was recorded first, so the
+	 * entry this clears was already replaced and nothing is returned.
+	 */
+	swap_backend_erase(swpentry);
 
 	count_vm_event(ZSWPWB);
 	if (entry->objcg)
@@ -1205,8 +1189,21 @@ static int zswap_writeback_entry(struct swap_io_ctx *ctx,
 	return 0;
 
 err:
-	if (is_xswap && phys.val)
+	if (is_xswap && phys.val) {
+		void *old;
+
 		xswap_backend_free(swpentry, phys, 0);
+		/*
+		 * Reserving the destination displaced the entry from the
+		 * backend table, and it is still in zswap: put it back.
+		 * The table exists by now, so this cannot fail.  A handle
+		 * that was already there is stale; do not leak it.
+		 */
+		old = swap_backend_set(swpentry, entry);
+		WARN_ON_ONCE(IS_ERR(old));
+		if (!IS_ERR_OR_NULL(old) && old != entry)
+			zswap_entry_free(old);
+	}
 	swap_cache_del_folio(folio);
 	folio_unlock(folio);
 	folio_put(folio);
@@ -1290,7 +1287,7 @@ static enum lru_status shrink_memcg_cb(struct list_head *item, struct list_lru_o
 	/*
 	 * Once the lru lock is dropped, the entry might get freed. The
 	 * swpentry is copied to the stack, and entry isn't deref'd again
-	 * until the entry is verified to still be alive in the tree.
+	 * until the entry is verified to still be in the backend table.
 	 */
 	swpentry = entry->swpentry;
 
@@ -1623,19 +1620,17 @@ static bool zswap_store_page(struct folio *folio, long index,
 		goto compress_failed;
 
 	/*
-	 * Set pool_idx before the xa_store() below publishes the entry, or a
-	 * concurrent reader could resolve a stale pool_idx left by slab reuse
-	 * to an unrelated live pool.
+	 * Set pool_idx before swap_backend_set() below publishes the entry,
+	 * or a concurrent reader could resolve a stale pool_idx left by slab
+	 * reuse to an unrelated live pool.
 	 */
 	entry->pool_idx = pool->idx;
 
-	old = xa_store(swap_zswap_tree(page_swpentry),
-		       swp_offset(page_swpentry),
-		       entry, GFP_KERNEL);
-	if (xa_is_err(old)) {
-		int err = xa_err(old);
+	old = swap_backend_set(page_swpentry, entry);
+	if (IS_ERR(old)) {
+		int err = PTR_ERR(old);
 
-		WARN_ONCE(err != -ENOMEM, "unexpected xarray error: %d\n", err);
+		WARN_ONCE(err != -ENOMEM, "unexpected backend index error: %d\n", err);
 		zswap_reject_alloc_fail++;
 		goto store_failed;
 	}
@@ -1649,11 +1644,8 @@ static bool zswap_store_page(struct folio *folio, long index,
 		zswap_entry_free(old);
 
 	/*
-	 * The entry is successfully compressed and stored in the tree, there is
-	 * no further possibility of failure. Grab refs to the pool and objcg,
-	 * charge zswap memory, and increment zswap_stored_pages.
-	 * The opposite actions will be performed by zswap_entry_free()
-	 * when the entry is removed from the tree.
+	 * The entry is stored and cannot fail now.  Take the pool and objcg
+	 * refs and charge zswap memory; zswap_entry_free() undoes them.
 	 */
 	zswap_pool_get(pool);
 	if (objcg) {
@@ -1665,8 +1657,8 @@ static bool zswap_store_page(struct folio *folio, long index,
 		atomic_long_inc(&zswap_stored_incompressible_pages);
 
 	/*
-	 * We finish initializing the entry while it's already in xarray.
-	 * This is safe because:
+	 * We finish initializing the entry while it's already in the backend
+	 * table.  This is safe because:
 	 *
 	 * 1. Concurrent stores and invalidations are excluded by folio lock.
 	 *
@@ -1773,22 +1765,13 @@ check_old:
  */
 bool zswap_is_present(swp_entry_t entry, unsigned int nr)
 {
-	pgoff_t offset = swp_offset(entry);
-	struct xarray *tree = swap_zswap_tree(entry);
-	unsigned long index = offset;
-
-	if (zswap_never_enabled() || xa_empty(tree))
-		return false;
-
 	/*
 	 * A pinned range is at most SWAPFILE_CLUSTER slots and is aligned to
-	 * its own size, so one tree covers all of it and a single lookup is
-	 * enough. Scanning only part of the range would report a false
+	 * its own size, so the whole range sits in one cluster and one
+	 * table. Scanning only part of the range would report a false
 	 * "absent" and let the caller read a stale copy from the device.
 	 */
-	BUILD_BUG_ON(SWAPFILE_CLUSTER > ZSWAP_ADDRESS_SPACE_PAGES);
-
-	return xa_find(tree, &index, offset + nr - 1, XA_PRESENT);
+	return swap_backend_present(entry, nr);
 }
 
 /**
@@ -1811,8 +1794,6 @@ bool zswap_is_present(swp_entry_t entry, unsigned int nr)
 int zswap_load(struct folio *folio)
 {
 	swp_entry_t swp = folio->swap;
-	pgoff_t offset = swp_offset(swp);
-	struct xarray *tree = swap_zswap_tree(swp);
 	struct zswap_entry *entry;
 
 	VM_WARN_ON_ONCE(!folio_test_locked(folio));
@@ -1836,7 +1817,7 @@ int zswap_load(struct folio *folio)
 		return -ENOENT;
 	}
 
-	entry = xa_load(tree, offset);
+	entry = swap_backend_get(swp);
 	if (!entry)
 		return -ENOENT;
 
@@ -1859,7 +1840,7 @@ int zswap_load(struct folio *folio)
 	 * compression work.
 	 */
 	folio_mark_dirty(folio);
-	xa_erase(tree, offset);
+	swap_backend_erase(swp);
 	zswap_entry_free(entry);
 
 	folio_unlock(folio);
@@ -1868,60 +1849,23 @@ int zswap_load(struct folio *folio)
 
 void zswap_invalidate(int type, pgoff_t offset, unsigned long nr_entries)
 {
-	struct zswap_entry *entry;
-	struct xarray *tree;
 	unsigned long i;
 
 	if (zswap_never_enabled())
 		return;
 
+	/*
+	 * The slot free path runs under the cluster lock once the slots are
+	 * no longer allocatable, and the store rollback holds the folio
+	 * lock, so only one caller can see a tagged handle.
+	 */
 	for (i = 0; i < nr_entries; i++) {
-		tree = zswap_tree(type, offset + i);
+		struct zswap_entry *entry;
 
-		if (xa_empty(tree))
-			continue;
-
-		entry = xa_erase(tree, offset + i);
+		entry = swap_backend_erase(swp_entry(type, offset + i));
 		if (entry)
 			zswap_entry_free(entry);
 	}
-}
-
-int zswap_swapon(int type, unsigned long nr_pages)
-{
-	struct xarray *trees, *tree;
-	unsigned int nr, i;
-
-	nr = DIV_ROUND_UP(nr_pages, ZSWAP_ADDRESS_SPACE_PAGES);
-	trees = kvzalloc_objs(*tree, nr);
-	if (!trees) {
-		pr_err("alloc failed, zswap disabled for swap type %d\n", type);
-		return -ENOMEM;
-	}
-
-	for (i = 0; i < nr; i++)
-		xa_init(trees + i);
-
-	nr_zswap_trees[type] = nr;
-	zswap_trees[type] = trees;
-	return 0;
-}
-
-void zswap_swapoff(int type)
-{
-	struct xarray *trees = zswap_trees[type];
-	unsigned int i;
-
-	if (!trees)
-		return;
-
-	/* try_to_unuse() invalidated all the entries already */
-	for (i = 0; i < nr_zswap_trees[type]; i++)
-		WARN_ON_ONCE(!xa_empty(trees + i));
-
-	kvfree(trees);
-	nr_zswap_trees[type] = 0;
-	zswap_trees[type] = NULL;
 }
 
 /*********************************
