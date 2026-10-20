@@ -4885,9 +4885,39 @@ void *swap_backend_erase(swp_entry_t swp)
 }
 
 /*
+ * Drop the handles of a range of slots. A range is a folio's slots or a
+ * cluster's free batch, so it never crosses a cluster: the caller holds
+ * either the cluster lock (slot free) or the folio lock (store rollback).
+ *
+ * Clamp and warn if the one-cluster invariant ever breaks; the next
+ * cluster is not protected here and the remaining slots are not erased.
+ */
+void swap_backend_erase_range(swp_entry_t swp, unsigned long nr)
+{
+	struct swap_cluster_info *ci = __swap_entry_to_cluster(swp);
+	unsigned int slot = swp_cluster_offset(swp);
+	unsigned long *tbl = READ_ONCE(ci->backend_table);
+	unsigned long n = min_t(unsigned long, nr, SWAPFILE_CLUSTER - slot);
+
+	VM_WARN_ON_ONCE(nr > SWAPFILE_CLUSTER - slot);
+	if (!tbl)
+		return;
+
+	for (unsigned int i = 0; i < n; i++) {
+		unsigned long val = READ_ONCE(tbl[slot + i]);
+
+		if (!swap_backend_is_zswap(val))
+			continue;
+		WRITE_ONCE(tbl[slot + i], 0);
+		zswap_entry_free(swap_backend_decode_zswap(val));
+	}
+}
+
+/*
  * Drop the table of a cluster that is going away. An untagged value is an
- * xswap physical backend that has to be given back; a tagged one would be a
- * leak, the slot free path invalidates those first. Caller holds ci->lock.
+ * xswap physical backend that has to be given back; a tagged one should
+ * have been invalidated by the slot free path, but release it here too so a
+ * broken invariant cannot leak it. Caller holds ci->lock.
  */
 static void swap_backend_table_free(struct swap_info_struct *si,
 				    struct swap_cluster_info *ci)
@@ -4901,9 +4931,14 @@ static void swap_backend_table_free(struct swap_info_struct *si,
 	for (slot = 0; slot < SWAPFILE_CLUSTER; slot++) {
 		unsigned long val = READ_ONCE(tbl[slot]);
 
-		VM_WARN_ON_ONCE(swap_backend_is_zswap(val));
+		if (swap_backend_is_zswap(val)) {
+			VM_WARN_ON_ONCE(1);
+			WRITE_ONCE(tbl[slot], 0);
+			zswap_entry_free(swap_backend_decode_zswap(val));
+			continue;
+		}
 #ifdef CONFIG_XSWAP
-		if (val && !swap_backend_is_zswap(val))
+		if (val)
 			xswap_release_slot_backend(si, ci, slot);
 #else
 		VM_WARN_ON_ONCE(val);

@@ -766,7 +766,7 @@ static void zswap_entry_cache_free(struct zswap_entry *entry)
  * Carries out the common pattern of freeing an entry's zsmalloc allocation,
  * freeing the entry itself, and decrementing the number of stored pages.
  */
-static void zswap_entry_free(struct zswap_entry *entry)
+void zswap_entry_free(struct zswap_entry *entry)
 {
 	struct zswap_pool *pool = zswap_entry_pool(entry);
 
@@ -1849,8 +1849,6 @@ int zswap_load(struct folio *folio)
 
 void zswap_invalidate(int type, pgoff_t offset, unsigned long nr_entries)
 {
-	unsigned long i;
-
 	if (zswap_never_enabled())
 		return;
 
@@ -1859,13 +1857,7 @@ void zswap_invalidate(int type, pgoff_t offset, unsigned long nr_entries)
 	 * no longer allocatable, and the store rollback holds the folio
 	 * lock, so only one caller can see a tagged handle.
 	 */
-	for (i = 0; i < nr_entries; i++) {
-		struct zswap_entry *entry;
-
-		entry = swap_backend_erase(swp_entry(type, offset + i));
-		if (entry)
-			zswap_entry_free(entry);
-	}
+	swap_backend_erase_range(swp_entry(type, offset), nr_entries);
 }
 
 /*********************************

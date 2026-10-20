@@ -229,6 +229,7 @@ extern int swap_retry_table_alloc(swp_entry_t entry, gfp_t gfp);
 void *swap_backend_get(swp_entry_t entry);
 void *swap_backend_set(swp_entry_t entry, void *handle);
 void *swap_backend_erase(swp_entry_t entry);
+void swap_backend_erase_range(swp_entry_t entry, unsigned long nr);
 bool swap_backend_present(swp_entry_t entry, unsigned int nr);
 
 /*

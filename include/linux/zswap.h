@@ -6,6 +6,7 @@
 #include <linux/mm_types.h>
 
 struct lruvec;
+struct zswap_entry;
 
 extern atomic_long_t zswap_stored_pages;
 
@@ -25,6 +26,7 @@ struct zswap_lruvec_state {
 };
 
 unsigned long zswap_total_pages(void);
+void zswap_entry_free(struct zswap_entry *entry);
 bool zswap_store(struct folio *folio, bool may_enter_fs);
 int zswap_load(struct folio *folio);
 void zswap_invalidate(int type, pgoff_t offset, unsigned long nr_entries);
@@ -37,6 +39,8 @@ bool zswap_is_present(swp_entry_t entry, unsigned int nr);
 #else
 
 struct zswap_lruvec_state {};
+
+static inline void zswap_entry_free(struct zswap_entry *entry) {}
 
 static inline bool zswap_store(struct folio *folio, bool may_enter_fs)
 {
