@@ -111,6 +111,18 @@ static inline bool swap_backend_is_zswap(unsigned long val)
 static void swap_backend_table_free(struct swap_info_struct *si,
 				    struct swap_cluster_info *ci);
 
+#ifndef CONFIG_XSWAP
+static inline void xswap_mark_cache_only(struct swap_info_struct *si,
+					 struct swap_cluster_info *ci,
+					 unsigned int slot) { }
+static inline void xswap_clear_cache_only(struct swap_info_struct *si,
+					  struct swap_cluster_info *ci,
+					  unsigned int start, unsigned int nr) { }
+static inline void xswap_release_slot_backend(struct swap_info_struct *si,
+					      struct swap_cluster_info *ci,
+					      unsigned int slot) { }
+#endif
+
 #ifdef CONFIG_XSWAP
 /*
  * Clusters mapped per grow: one page worth of cluster_info, so the
@@ -2027,8 +2039,12 @@ static void swap_put_entries_cluster(struct swap_info_struct *si,
 	unsigned int nr_reclaimed;
 	unsigned long swp_tb;
 	int ci_batch = -1;
+	unsigned long *backend_tbl = NULL;
 
 	ci = swap_cluster_lock(si, offset);
+	/* Only an xswap slot can own a physical backend. */
+	if (IS_ENABLED(CONFIG_XSWAP) && (si->flags & SWP_XSWAP))
+		backend_tbl = ci->backend_table;
 	ci_off = offset % SWAPFILE_CLUSTER;
 	ci_end = ci_off + nr;
 	do {
@@ -2042,10 +2058,8 @@ static void swap_put_entries_cluster(struct swap_info_struct *si,
 			}
 			/* count will be 0 after put, slot can be reclaimed */
 			need_reclaim = true;
-#ifdef CONFIG_XSWAP
-			if (ci->backend_table)
+			if (backend_tbl)
 				xswap_mark_cache_only(si, ci, ci_off);
-#endif
 		}
 		/*
 		 * A count != 1 or cached slot can't be freed. Put its swap
@@ -2152,10 +2166,9 @@ restart:
 			goto failed;
 		}
 	} while (++ci_off < ci_end);
-#ifdef CONFIG_XSWAP
-	if (ci->backend_table)
+	if (IS_ENABLED(CONFIG_XSWAP) && (si->flags & SWP_XSWAP) &&
+	    ci->backend_table)
 		xswap_clear_cache_only(si, ci, ci_start, nr);
-#endif
 	swap_cluster_unlock(ci);
 	return 0;
 failed:
@@ -2496,6 +2509,10 @@ void __swap_cluster_free_entries(struct swap_info_struct *si,
 	unsigned long ci_head = cluster_offset(si, ci);
 	unsigned int batch_off = ci_off;
 	bool is_xswap = si->flags & SWP_XSWAP;
+	unsigned long *backend_tbl = NULL;
+
+	if (IS_ENABLED(CONFIG_XSWAP) && is_xswap)
+		backend_tbl = ci->backend_table;
 
 	VM_WARN_ON(ci->count < nr_pages);
 
@@ -2510,10 +2527,12 @@ void __swap_cluster_free_entries(struct swap_info_struct *si,
 		VM_WARN_ON(!swp_tb_is_hibernation(old_tb) &&
 			   (!swp_tb_is_shadow(old_tb) || __swp_tb_get_count(old_tb) > 1));
 
-#ifdef CONFIG_XSWAP
-		if (ci->backend_table && ci->backend_table[ci_off])
-			xswap_release_slot_backend(si, ci, ci_off);
-#endif
+		if (backend_tbl) {
+			unsigned long val = READ_ONCE(backend_tbl[ci_off]);
+
+			if (val && !swap_backend_is_zswap(val))
+				xswap_release_slot_backend(si, ci, ci_off);
+		}
 
 		/* Resetting the slot to NULL also clears the inline flags. */
 		__swap_table_set(ci, ci_off, null_to_swp_tb());
@@ -4938,8 +4957,13 @@ static void swap_backend_table_free(struct swap_info_struct *si,
 			continue;
 		}
 #ifdef CONFIG_XSWAP
-		if (val)
-			xswap_release_slot_backend(si, ci, slot);
+		if (!val)
+			continue;
+		if (!(si->flags & SWP_XSWAP)) {
+			VM_WARN_ON_ONCE(1);
+			continue;
+		}
+		xswap_release_slot_backend(si, ci, slot);
 #else
 		VM_WARN_ON_ONCE(val);
 #endif
