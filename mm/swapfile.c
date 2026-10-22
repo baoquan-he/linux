@@ -2126,10 +2126,22 @@ failed:
 static bool folio_may_zswap(struct folio *folio)
 {
 	struct obj_cgroup *objcg = get_obj_cgroup_from_folio(folio);
-	bool may_zswap = !objcg || obj_cgroup_may_zswap(objcg);
+	struct mem_cgroup *memcg;
+	bool may_zswap = true;
 
-	if (objcg)
+	if (objcg) {
+		memcg = get_mem_cgroup_from_objcg(objcg);
+		/*
+		 * The lockless check reads a stale snapshot. If it says
+		 * full, flush and look again: a false negative would route
+		 * the folio away from the only xswap device and fail the
+		 * allocation.
+		 */
+		may_zswap = mem_cgroup_may_zswap(memcg, false) ||
+			    mem_cgroup_may_zswap(memcg, true);
+		mem_cgroup_put(memcg);
 		obj_cgroup_put(objcg);
+	}
 	return may_zswap;
 }
 
