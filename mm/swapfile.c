@@ -4663,8 +4663,9 @@ static void xswap_free_xs_table(struct swap_info_struct *si,
 	ci->xs_table = NULL;
 }
 
-/* Order-0 slot from @si, no folio attached; goes through the per-CPU cache. */
-static unsigned long xswap_alloc_slot_local(struct swap_info_struct *si)
+/* A range of 1 << @order slots, no folio attached. */
+static unsigned long xswap_alloc_slot_local(struct swap_info_struct *si,
+					    unsigned int order)
 {
 	struct swap_cluster_info *ci;
 	unsigned long pcp_offset, offset = SWAP_ENTRY_INVALID;
@@ -4677,26 +4678,26 @@ static unsigned long xswap_alloc_slot_local(struct swap_info_struct *si)
 	 * again.  Start from the cached cursor if it already points at this
 	 * device, but never install this device for the next swapout.
 	 */
-	if (this_cpu_read(percpu_swap_cluster.si[0]) == si) {
-		pcp_offset = this_cpu_read(percpu_swap_cluster.offset[0]);
+	if (this_cpu_read(percpu_swap_cluster.si[order]) == si) {
+		pcp_offset = this_cpu_read(percpu_swap_cluster.offset[order]);
 		if (pcp_offset) {
 			ci = swap_cluster_lock(si, pcp_offset);
-			if (cluster_is_usable(ci, 0))
+			if (cluster_is_usable(ci, order))
 				offset = alloc_swap_scan_cluster(si, ci, NULL,
-								 pcp_offset, 0,
+								 pcp_offset, order,
 								 true);
 			else
 				swap_cluster_unlock(ci);
 		}
 	}
 	if (offset == SWAP_ENTRY_INVALID)
-		offset = cluster_alloc_swap_entry(si, NULL, 0, true);
+		offset = cluster_alloc_swap_entry(si, NULL, order, true);
 	local_unlock(&percpu_swap_cluster.lock);
 
 	return offset;
 }
 
-static swp_entry_t xswap_alloc_phys_slot(bool may_enter_fs)
+static swp_entry_t xswap_alloc_phys_slot(unsigned int order, bool may_enter_fs)
 {
 	struct swap_info_struct *devs[MAX_SWAPFILES], *si;
 	int nr = 0, i;
@@ -4734,7 +4735,7 @@ static swp_entry_t xswap_alloc_phys_slot(bool may_enter_fs)
 			put_swap_device(devs[i]);
 			continue;
 		}
-		offset = xswap_alloc_slot_local(devs[i]);
+		offset = xswap_alloc_slot_local(devs[i], order);
 		put_swap_device(devs[i]);
 		if (offset && offset != SWAP_ENTRY_INVALID)
 			return swp_entry(devs[i]->type, offset);
@@ -4760,25 +4761,33 @@ static void xswap_install_rmap(swp_entry_t phys, swp_entry_t entry)
 	}
 }
 
-swp_entry_t xswap_backend_alloc(swp_entry_t entry, bool may_enter_fs)
+/* Back the range of 1 << @order slots at @entry with contiguous physical slots. */
+swp_entry_t xswap_backend_alloc(swp_entry_t entry, unsigned int order,
+				bool may_enter_fs)
 {
 	struct swap_info_struct *si = __swap_entry_to_info(entry);
 	struct swap_cluster_info *ci;
+	unsigned long nr = 1UL << order;
 	unsigned long off = swp_offset(entry);
-	unsigned long swp_tb;
-	swp_entry_t phys, old;
+	swp_entry_t phys;
+	unsigned int i;
 
 	/*
 	 * A folio that was written back, redirtied while still in the swap
 	 * cache and is now written out again still records the old slot range.
 	 * Drop it before the new one replaces it.
 	 */
-	ci = swap_cluster_lock(si, off);
-	if (ci) {
-		old = xswap_slot_backend(ci, off % SWAPFILE_CLUSTER);
-		swap_cluster_unlock(ci);
+	for (i = 0; i < nr; i++) {
+		struct swap_cluster_info *oci;
+		swp_entry_t old;
+
+		oci = swap_cluster_lock(si, off + i);
+		if (!oci)
+			continue;
+		old = xswap_slot_backend(oci, (off + i) % SWAPFILE_CLUSTER);
+		swap_cluster_unlock(oci);
 		if (old.val)
-			xswap_backend_free(entry, old);
+			xswap_backend_free(swp_entry(si->type, off + i), old, 0);
 	}
 
 	/*
@@ -4794,7 +4803,7 @@ swp_entry_t xswap_backend_alloc(swp_entry_t entry, bool may_enter_fs)
 	}
 	swap_cluster_unlock(ci);
 
-	phys = xswap_alloc_phys_slot(may_enter_fs);
+	phys = xswap_alloc_phys_slot(order, may_enter_fs);
 	if (!phys.val)
 		return phys;
 
@@ -4802,53 +4811,64 @@ swp_entry_t xswap_backend_alloc(swp_entry_t entry, bool may_enter_fs)
 	 * The slot is a shadow until the reverse map is installed below.
 	 * Physical swapoff can see it and retry; the window is short and
 	 * try_to_unuse() reschedules.
-	 *
-	 * Owner first, then the reverse map, under one hold of the lock.
 	 */
-	ci = swap_cluster_lock(si, off);
-	if (!ci) {
-		xswap_backend_free(entry, phys);
-		return (swp_entry_t){};
-	}
-	/* The table is preallocated above, so this cannot fail. */
-	if (!xswap_slot_set_backend(ci, off % SWAPFILE_CLUSTER, phys))
-		VM_WARN_ON_ONCE(1);
-	xswap_install_rmap(phys, entry);
+	/* One IO reads a large folio, so its range has to be contiguous. */
+	VM_WARN_ON_ONCE(swp_offset(phys) % nr);
+	VM_WARN_ON_ONCE(off % SWAPFILE_CLUSTER + nr > SWAPFILE_CLUSTER);
 
-	/*
-	 * The folio can lose its last reference while the owner is not
-	 * recorded yet; that path cannot mark the slot for us.
-	 */
-	swp_tb = __swap_table_get(ci, off % SWAPFILE_CLUSTER);
-	if (swp_tb_is_folio(swp_tb) && !swp_tb_get_count(swp_tb))
-		xswap_mark_cache_only(si, ci, off % SWAPFILE_CLUSTER);
+	/* Owner first, then the reverse map, under one hold of the lock. */
+	ci = swap_cluster_lock(si, off);
+	for (i = 0; i < nr; i++) {
+		unsigned int slot = (off + i) % SWAPFILE_CLUSTER;
+		swp_entry_t cur = swp_entry(swp_type(phys), swp_offset(phys) + i);
+		unsigned long swp_tb;
+
+		/* The table is preallocated above, so this cannot fail. */
+		if (!xswap_slot_set_backend(ci, slot, cur))
+			VM_WARN_ON_ONCE(1);
+		xswap_install_rmap(cur, swp_entry(si->type, off + i));
+
+		/*
+		 * The folio can lose its last reference while the owner is
+		 * not recorded yet; that path cannot mark the slot for us.
+		 */
+		swp_tb = __swap_table_get(ci, slot);
+		if (swp_tb_is_folio(swp_tb) && !swp_tb_get_count(swp_tb))
+			xswap_mark_cache_only(si, ci, slot);
+	}
 	swap_cluster_unlock(ci);
 
 	return phys;
 }
 
 /* Undo xswap_backend_alloc(): the zswap copy is still in place. */
-void xswap_backend_free(swp_entry_t entry, swp_entry_t phys)
+void xswap_backend_free(swp_entry_t entry, swp_entry_t phys, unsigned int order)
 {
 	struct swap_info_struct *si = __swap_entry_to_info(entry);
-	struct swap_info_struct *psi;
-	struct swap_cluster_info *ci;
+	struct swap_info_struct *psi = swap_type_to_info(swp_type(phys));
+	unsigned long nr = 1UL << order;
 	unsigned long off = swp_offset(entry);
+	unsigned long poff = swp_offset(phys);
+	unsigned int i;
 
-	ci = swap_cluster_lock(si, off);
-	if (ci) {
-		unsigned int slot = off % SWAPFILE_CLUSTER;
-		unsigned long *xs = ci->xs_table;
+	for (i = 0; i < nr; i++) {
+		struct swap_cluster_info *ci;
 
-		if (xs && xs[slot] == phys.val)
-			WRITE_ONCE(xs[slot], 0);
-		swap_cluster_unlock(ci);
+		ci = swap_cluster_lock(si, off + i);
+		if (ci) {
+			unsigned int slot = (off + i) % SWAPFILE_CLUSTER;
+			unsigned long *xs = ci->xs_table;
+
+			if (xs && xs[slot] == phys.val + i)
+				WRITE_ONCE(xs[slot], 0);
+			swap_cluster_unlock(ci);
+		}
+
+		/* xswap_free_phys_slot() clears the reverse mapping. */
+		if (psi)
+			xswap_free_phys_slot(psi, swp_entry(si->type, off + i),
+					     swp_entry(swp_type(phys), poff + i));
 	}
-
-	/* xswap_free_phys_slot() clears the reverse mapping. */
-	psi = swap_type_to_info(swp_type(phys));
-	if (psi)
-		xswap_free_phys_slot(psi, entry, phys);
 }
 
 static int xswap_map_clusters(struct swap_info_struct *si,
