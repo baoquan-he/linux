@@ -4761,8 +4761,21 @@ swp_entry_t xswap_backend_alloc(swp_entry_t entry)
 	struct swap_info_struct *si = __swap_entry_to_info(entry);
 	struct swap_cluster_info *ci;
 	unsigned long off = swp_offset(entry);
-	swp_entry_t phys;
+	swp_entry_t phys, old;
 	bool recorded = false;
+
+	/*
+	 * A folio that was written back, redirtied while still in the swap
+	 * cache and is now written out again still records the old slot range.
+	 * Drop it before the new one replaces it.
+	 */
+	ci = swap_cluster_lock(si, off);
+	if (ci) {
+		old = xswap_slot_backend(ci, off % SWAPFILE_CLUSTER);
+		swap_cluster_unlock(ci);
+		if (old.val)
+			xswap_backend_free(entry, old);
+	}
 
 	phys = xswap_alloc_phys_slot();
 	if (!phys.val)
