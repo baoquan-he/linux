@@ -1066,6 +1066,8 @@ struct zswap_shrink_ctl {
 	 * the swap cache, and set it to true.
 	 */
 	bool *encountered_page_in_swapcache;
+	/* Whether the backing allocation may enter the filesystem. */
+	bool may_enter_fs;
 };
 
 /*
@@ -1085,7 +1087,7 @@ struct zswap_shrink_ctl {
  */
 static int zswap_writeback_entry(struct swap_io_ctx *ctx,
 				 struct zswap_entry *entry,
-				 swp_entry_t swpentry)
+				 swp_entry_t swpentry, bool may_enter_fs)
 {
 	struct xarray *tree;
 	pgoff_t offset = swp_offset(swpentry);
@@ -1159,7 +1161,7 @@ static int zswap_writeback_entry(struct swap_io_ctx *ctx,
 
 	/* Reserve the destination before dropping the zswap copy. */
 	if (is_xswap) {
-		phys = xswap_backend_alloc(swpentry);
+		phys = xswap_backend_alloc(swpentry, may_enter_fs);
 		if (!phys.val) {
 			ret = -ENOMEM;
 			goto err;
@@ -1236,6 +1238,7 @@ err:
  *    can expect from writeback. We scale down the number of objects available
  *    for reclaim by this ratio.
  */
+
 static enum lru_status shrink_memcg_cb(struct list_head *item, struct list_lru_one *l,
 				       void *arg)
 {
@@ -1312,7 +1315,8 @@ static enum lru_status shrink_memcg_cb(struct list_head *item, struct list_lru_o
 	 */
 	spin_unlock(&l->lock);
 
-	writeback_result = zswap_writeback_entry(&ctl->io_ctx, entry, swpentry);
+	writeback_result = zswap_writeback_entry(&ctl->io_ctx, entry, swpentry,
+						 ctl->may_enter_fs);
 
 	if (writeback_result) {
 		zswap_reject_reclaim_fail++;
@@ -1340,6 +1344,7 @@ static unsigned long zswap_shrinker_scan(struct shrinker *shrinker,
 	bool encountered_page_in_swapcache = false;
 	struct zswap_shrink_ctl ctl = {
 		.encountered_page_in_swapcache = &encountered_page_in_swapcache,
+		.may_enter_fs = !!(sc->gfp_mask & __GFP_FS),
 	};
 	unsigned long shrink_ret;
 	struct blk_plug plug;
@@ -1459,9 +1464,11 @@ static struct shrinker *zswap_alloc_shrinker(void)
  * were scanned but none could be written back, or -ENOENT if @memcg has
  * writeback disabled, is a zombie cgroup, or has empty zswap LRUs.
  */
-static int shrink_memcg(struct mem_cgroup *memcg)
+static int shrink_memcg(struct mem_cgroup *memcg, bool may_enter_fs)
 {
-	struct zswap_shrink_ctl ctl = {};
+	struct zswap_shrink_ctl ctl = {
+		.may_enter_fs = may_enter_fs,
+	};
 	int nid, shrunk = 0, scanned = 0;
 	struct blk_plug plug;
 
@@ -1560,7 +1567,7 @@ static void shrink_worker(struct work_struct *w)
 			goto resched;
 		}
 
-		ret = shrink_memcg(memcg);
+		ret = shrink_memcg(memcg, true);
 		/* drop the extra reference */
 		mem_cgroup_put(memcg);
 
@@ -1682,7 +1689,7 @@ compress_failed:
 	return false;
 }
 
-bool zswap_store(struct folio *folio)
+bool zswap_store(struct folio *folio, bool may_enter_fs)
 {
 	long nr_pages = folio_nr_pages(folio);
 	swp_entry_t swp = folio->swap;
@@ -1701,7 +1708,7 @@ bool zswap_store(struct folio *folio)
 	objcg = get_obj_cgroup_from_folio(folio);
 	if (objcg && !obj_cgroup_may_zswap(objcg)) {
 		memcg = get_mem_cgroup_from_objcg(objcg);
-		if (shrink_memcg(memcg)) {
+		if (shrink_memcg(memcg, may_enter_fs)) {
 			mem_cgroup_put(memcg);
 			goto put_objcg;
 		}

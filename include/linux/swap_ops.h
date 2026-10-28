@@ -28,6 +28,7 @@ struct swap_io_ctx {
 	bool			in_delayacct;
 	bool			in_thrashing;
 	unsigned long		in_memstall;
+	bool			may_enter_fs;	/* this context may enter the fs */
 };
 
 /*
