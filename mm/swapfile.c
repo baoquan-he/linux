@@ -1170,10 +1170,9 @@ static bool cluster_scan_range(struct swap_info_struct *si,
 static bool __swap_cluster_alloc_entries(struct swap_info_struct *si,
 					 struct swap_cluster_info *ci,
 					 struct folio *folio,
-					 unsigned int ci_off)
+					 unsigned int ci_off, unsigned int order)
 {
-	unsigned int order;
-	unsigned long nr_pages;
+	unsigned long nr_pages = 1UL << order;
 
 	lockdep_assert_held(&ci->lock);
 
@@ -1192,14 +1191,10 @@ static bool __swap_cluster_alloc_entries(struct swap_info_struct *si,
 	 * freed by its owner.
 	 */
 	if (likely(folio)) {
-		order = folio_order(folio);
-		nr_pages = 1 << order;
 		swap_cluster_assert_empty(ci, ci_off, nr_pages, false);
 		__swap_cache_add_folio(ci, folio, swp_entry(si->type,
 							    ci_off + cluster_offset(si, ci)));
 	} else {
-		order = 0;
-		nr_pages = 1;
 		swap_cluster_assert_empty(ci, ci_off, 1, false);
 		/* Owned by hibernation or the xswap backend; never cached. */
 		__swap_table_set(ci, ci_off, SWP_TB_HIB);
@@ -1232,13 +1227,13 @@ static bool swap_prefer_free_cluster(struct swap_info_struct *si)
 static unsigned long alloc_swap_scan_cluster(struct swap_info_struct *si,
 					     struct swap_cluster_info *ci,
 					     struct folio *folio,
-					     unsigned long offset, bool no_cache)
+					     unsigned long offset,
+					     unsigned int order, bool no_cache)
 {
 	unsigned long next = SWAP_ENTRY_INVALID, found = SWAP_ENTRY_INVALID;
 	unsigned long start = ALIGN_DOWN(offset, SWAPFILE_CLUSTER);
-	unsigned int order = likely(folio) ? folio_order(folio) : 0;
 	unsigned long end = start + SWAPFILE_CLUSTER;
-	unsigned int nr_pages = 1 << order;
+	unsigned long nr_pages = 1UL << order;
 	bool need_reclaim, ret, usable;
 
 	lockdep_assert_held(&ci->lock);
@@ -1261,7 +1256,8 @@ static unsigned long alloc_swap_scan_cluster(struct swap_info_struct *si,
 			if (!ret)
 				continue;
 		}
-		if (!__swap_cluster_alloc_entries(si, ci, folio, offset % SWAPFILE_CLUSTER))
+		if (!__swap_cluster_alloc_entries(si, ci, folio,
+						  offset % SWAPFILE_CLUSTER, order))
 			break;
 		found = offset;
 		offset += nr_pages;
@@ -1288,7 +1284,8 @@ out:
 static unsigned long alloc_swap_scan_list(struct swap_info_struct *si,
 					  struct list_head *list,
 					  struct folio *folio,
-					  bool scan_all, bool no_cache)
+					  unsigned int order, bool scan_all,
+					  bool no_cache)
 {
 	unsigned long found = SWAP_ENTRY_INVALID;
 
@@ -1299,7 +1296,7 @@ static unsigned long alloc_swap_scan_list(struct swap_info_struct *si,
 		if (!ci)
 			break;
 		offset = cluster_offset(si, ci);
-		found = alloc_swap_scan_cluster(si, ci, folio, offset,
+		found = alloc_swap_scan_cluster(si, ci, folio, offset, order,
 						no_cache);
 		if (found)
 			break;
@@ -1386,11 +1383,10 @@ static void swap_reclaim_work(struct work_struct *work)
  * cluster for current CPU too.
  */
 static unsigned long cluster_alloc_swap_entry(struct swap_info_struct *si,
-					      struct folio *folio,
+					      struct folio *folio, unsigned int order,
 					      bool no_cache)
 {
 	struct swap_cluster_info *ci;
-	unsigned int order = likely(folio) ? folio_order(folio) : 0;
 	unsigned long offset = SWAP_ENTRY_INVALID, found = SWAP_ENTRY_INVALID;
 #ifdef CONFIG_XSWAP
 	bool retried = false;
@@ -1422,7 +1418,7 @@ static unsigned long cluster_alloc_swap_entry(struct swap_info_struct *si,
 		if (cluster_is_usable(ci, order)) {
 			if (cluster_is_empty(ci))
 				offset = cluster_offset(si, ci);
-			found = alloc_swap_scan_cluster(si, ci, folio, offset,
+			found = alloc_swap_scan_cluster(si, ci, folio, offset, order,
 							no_cache);
 		} else {
 			swap_cluster_unlock(ci);
@@ -1440,26 +1436,28 @@ new_cluster:
 	 */
 	if ((!folio || no_cache) && order < PMD_ORDER) {
 		found = alloc_swap_scan_list(si, &si->frag_clusters[order],
-					     folio, false, no_cache);
+					     folio, order, false, no_cache);
 		if (found)
 			goto done;
 	}
 
 	if (swap_prefer_free_cluster(si)) {
-		found = alloc_swap_scan_list(si, &si->free_clusters, folio, false, no_cache);
+		found = alloc_swap_scan_list(si, &si->free_clusters,
+					     folio, order, false, no_cache);
 		if (found)
 			goto done;
 	}
 
 	if (order < PMD_ORDER) {
 		found = alloc_swap_scan_list(si, &si->nonfull_clusters[order],
-					     folio, true, no_cache);
+					     folio, order, true, no_cache);
 		if (found)
 			goto done;
 	}
 
 	if (!swap_prefer_free_cluster(si)) {
-		found = alloc_swap_scan_list(si, &si->free_clusters, folio, false, no_cache);
+		found = alloc_swap_scan_list(si, &si->free_clusters,
+					     folio, order, false, no_cache);
 		if (found)
 			goto done;
 	}
@@ -1475,7 +1473,8 @@ new_cluster:
 		 * failure is not critical. Scanning one cluster still
 		 * keeps the list rotated and reclaimed (for clean swap cache).
 		 */
-		found = alloc_swap_scan_list(si, &si->frag_clusters[order], folio, false, no_cache);
+		found = alloc_swap_scan_list(si, &si->frag_clusters[order],
+					     folio, order, false, no_cache);
 		if (found)
 			goto done;
 	}
@@ -1489,11 +1488,13 @@ new_cluster:
 		 * Clusters here have at least one usable slots and can't fail order 0
 		 * allocation, but reclaim may drop si->lock and race with another user.
 		 */
-		found = alloc_swap_scan_list(si, &si->frag_clusters[o], folio, true, no_cache);
+		found = alloc_swap_scan_list(si, &si->frag_clusters[o],
+					     folio, order, true, no_cache);
 		if (found)
 			goto done;
 
-		found = alloc_swap_scan_list(si, &si->nonfull_clusters[o], folio, true, no_cache);
+		found = alloc_swap_scan_list(si, &si->nonfull_clusters[o],
+					     folio, order, true, no_cache);
 		if (found)
 			goto done;
 	}
@@ -1726,7 +1727,7 @@ static bool swap_alloc_fast(struct folio *folio, bool may_zswap)
 	if (cluster_is_usable(ci, order)) {
 		if (cluster_is_empty(ci))
 			offset = cluster_offset(si, ci);
-		alloc_swap_scan_cluster(si, ci, folio, offset, false);
+		alloc_swap_scan_cluster(si, ci, folio, offset, order, false);
 	} else {
 		swap_cluster_unlock(ci);
 	}
@@ -1753,7 +1754,8 @@ start_over:
 		plist_requeue(&si->avail_list, &swap_avail_head);
 		spin_unlock(&swap_avail_lock);
 		if (get_swap_device_info(si)) {
-			cluster_alloc_swap_entry(si, folio, !may_zswap);
+			cluster_alloc_swap_entry(si, folio, folio_order(folio),
+						 !may_zswap);
 			put_swap_device(si);
 			if (folio_test_swapcache(folio))
 				return;
@@ -2639,12 +2641,12 @@ swp_entry_t swap_alloc_hibernation_slot(int type)
 		ci = swap_cluster_lock(si, pcp_offset);
 		if (cluster_is_usable(ci, 0))
 			offset = alloc_swap_scan_cluster(si, ci, NULL, pcp_offset,
-							 false);
+							 0, false);
 		else
 			swap_cluster_unlock(ci);
 	}
 	if (!offset)
-		offset = cluster_alloc_swap_entry(si, NULL, false);
+		offset = cluster_alloc_swap_entry(si, NULL, 0, false);
 	local_unlock(&percpu_swap_cluster.lock);
 	if (offset)
 		entry = swp_entry(si->type, offset);
@@ -4687,14 +4689,14 @@ static unsigned long xswap_alloc_slot_local(struct swap_info_struct *si)
 			ci = swap_cluster_lock(si, pcp_offset);
 			if (cluster_is_usable(ci, 0))
 				offset = alloc_swap_scan_cluster(si, ci, NULL,
-								 pcp_offset,
+								 pcp_offset, 0,
 								 true);
 			else
 				swap_cluster_unlock(ci);
 		}
 	}
 	if (offset == SWAP_ENTRY_INVALID)
-		offset = cluster_alloc_swap_entry(si, NULL, true);
+		offset = cluster_alloc_swap_entry(si, NULL, 0, true);
 	local_unlock(&percpu_swap_cluster.lock);
 
 	return offset;
