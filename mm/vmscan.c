@@ -613,10 +613,46 @@ static pageout_t pageout(struct swap_io_ctx *ctx, struct address_space *mapping,
 	 * or we failed to allocate contiguous swap entries, in which case
 	 * the split out folios get added back to folio_list.
 	 */
-	if (shmem_mapping(mapping))
+	if (shmem_mapping(mapping)) {
+		/*
+		 * shmem_writeout() cannot repair its page cache state on a
+		 * split return.  ctx is reused across folios, so reset it
+		 * every call.
+		 */
+		ctx->can_split = false;
 		res = shmem_writeout(ctx, folio, folio_list);
-	else
+	} else {
+		ctx->can_split = true;
 		res = swap_writeout(ctx, folio);
+	}
+
+	/*
+	 * The backend refused a contiguous range.  Split here; nothing else
+	 * will, and an activated large folio just comes back.
+	 */
+	if (res == SWAP_WRITEOUT_SPLIT) {
+		int order = folio_order(folio);
+
+		/*
+		 * The slots exist but no backend is recorded yet, so the
+		 * split only has to re-point each piece at its own slot.
+		 */
+		if (!split_folio_to_list(folio, folio_list)) {
+#ifdef CONFIG_TRANSPARENT_HUGEPAGE
+			if (order >= HPAGE_PMD_ORDER) {
+				count_memcg_folio_events(folio,
+					THP_SWPOUT_FALLBACK, 1);
+				count_vm_event(THP_SWPOUT_FALLBACK);
+			}
+#endif
+			count_mthp_stat(order, MTHP_STAT_SWPOUT_FALLBACK);
+			/* Pieces are queued; the folio is still locked. */
+			folio_clear_reclaim(folio);
+			return PAGE_ACTIVATE;
+		}
+		folio_mark_dirty(folio);
+		res = AOP_WRITEPAGE_ACTIVATE;
+	}
 
 	if (res < 0)
 		handle_write_error(mapping, folio, res);
@@ -1587,7 +1623,7 @@ retry:
 				    split_folio_to_list(folio, folio_list))
 					goto activate_locked;
 			}
-			ret = folio_alloc_swap(folio);
+			ret = folio_alloc_swap(folio, ctx.may_enter_fs);
 			if (ret) {
 				int __maybe_unused order = folio_order(folio);
 
@@ -1606,7 +1642,7 @@ retry:
 				}
 #endif
 				count_mthp_stat(order, MTHP_STAT_SWPOUT_FALLBACK);
-				if (folio_alloc_swap(folio))
+				if (folio_alloc_swap(folio, ctx.may_enter_fs))
 					goto activate_locked_split;
 			}
 			/*

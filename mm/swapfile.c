@@ -1372,13 +1372,35 @@ static void swap_reclaim_work(struct work_struct *work)
 	swap_reclaim_full_clusters(si, true);
 }
 
+#ifdef CONFIG_XSWAP
+/* Whether a block device that can back a large xswap folio is available. */
+static bool xswap_has_large_backend(bool may_enter_fs)
+{
+	struct swap_info_struct *si;
+	bool found = false;
+
+	spin_lock(&swap_avail_lock);
+	plist_for_each_entry(si, &swap_avail_head, avail_list) {
+		if ((si->flags & SWP_XSWAP) || !(si->flags & SWP_BLKDEV))
+			continue;
+		if (!may_enter_fs && (si->ops->flags & SWAP_OPS_F_REQUIRE_NOFS))
+			continue;
+		found = true;
+		break;
+	}
+	spin_unlock(&swap_avail_lock);
+
+	return found;
+}
+#endif /* CONFIG_XSWAP */
+
 /*
  * Try to allocate swap entries with specified order and try set a new
  * cluster for current CPU too.
  */
 static unsigned long cluster_alloc_swap_entry(struct swap_info_struct *si,
 					      struct folio *folio, unsigned int order,
-					      bool no_cache)
+					      bool may_enter_fs, bool no_cache)
 {
 	struct swap_cluster_info *ci;
 	unsigned long offset = SWAP_ENTRY_INVALID, found = SWAP_ENTRY_INVALID;
@@ -1388,13 +1410,24 @@ static unsigned long cluster_alloc_swap_entry(struct swap_info_struct *si,
 
 	/*
 	 * Swapfile is not block device so unable
-	 * to allocate large entries.
+	 * to allocate large entries. xswap has no backing file, so it can.
 	 */
-	if (order && !(si->flags & SWP_BLKDEV))
+	if (order && !(si->flags & SWP_BLKDEV) && !(si->flags & SWP_XSWAP))
 		return 0;
 
 #ifdef CONFIG_XSWAP
-	/* Grow before allocating: mapping pages can sleep. */
+	/* A large xswap folio needs a contiguous block device slot range behind it. */
+	if (order && (si->flags & SWP_XSWAP) &&
+	    atomic_read(&nr_real_swapfiles) &&
+	    !xswap_has_large_backend(may_enter_fs))
+		return 0;
+
+	/*
+	 * Top the range up early.  Every path below leaves through `done`,
+	 * so this has to come first; mapping pages can sleep, and doing it
+	 * from the allocation that would otherwise fail leaves nothing to
+	 * fall back on.
+	 */
 	if ((si->flags & SWP_XSWAP) && (si->flags & SWP_WRITEOK) &&
 	    xswap_should_grow(si))
 		xswap_grow(si, false);
@@ -1696,7 +1729,8 @@ static bool get_swap_device_info(struct swap_info_struct *si)
  * Fast path try to get swap entries with specified order from current
  * CPU's swap entry pool (a cluster).
  */
-static bool swap_alloc_fast(struct folio *folio, bool may_zswap)
+static bool swap_alloc_fast(struct folio *folio, bool may_zswap,
+			    bool may_enter_fs)
 {
 	unsigned int order = folio_order(folio);
 	struct swap_cluster_info *ci;
@@ -1731,7 +1765,8 @@ static bool swap_alloc_fast(struct folio *folio, bool may_zswap)
 }
 
 /* Rotate the device and switch to a new cluster */
-static void swap_alloc_slow(struct folio *folio, bool may_zswap)
+static void swap_alloc_slow(struct folio *folio, bool may_zswap,
+			    bool may_enter_fs)
 {
 	struct swap_info_struct *si, *next;
 
@@ -1749,7 +1784,7 @@ start_over:
 		spin_unlock(&swap_avail_lock);
 		if (get_swap_device_info(si)) {
 			cluster_alloc_swap_entry(si, folio, folio_order(folio),
-						 !may_zswap);
+						 may_enter_fs, !may_zswap);
 			put_swap_device(si);
 			if (folio_test_swapcache(folio))
 				return;
@@ -2094,18 +2129,20 @@ static bool folio_may_zswap(struct folio *folio)
 	return may_zswap;
 }
 
-/* Can a non-xswap device still take a slot? */
-static bool real_swap_has_room(void)
+/* Can a non-xswap device take a slot in this context? */
+static bool real_swap_has_room(bool may_enter_fs)
 {
 	struct swap_info_struct *si;
 	bool room = false;
 
 	spin_lock(&swap_avail_lock);
 	plist_for_each_entry(si, &swap_avail_head, avail_list) {
-		if (!(si->flags & SWP_XSWAP)) {
-			room = true;
-			break;
-		}
+		if ((si->flags & SWP_XSWAP) ||
+		    (!may_enter_fs &&
+		     (si->ops->flags & SWAP_OPS_F_REQUIRE_NOFS)))
+			continue;
+		room = true;
+		break;
 	}
 	spin_unlock(&swap_avail_lock);
 	return room;
@@ -2123,7 +2160,7 @@ static bool real_swap_has_room(void)
  * %-ENOSPC if no global swap space is available, or %-ENOMEM if splitting
  * would not help.
  */
-int folio_alloc_swap(struct folio *folio)
+int folio_alloc_swap(struct folio *folio, bool may_enter_fs)
 {
 	unsigned int order = folio_order(folio);
 	unsigned int size = 1 << order;
@@ -2165,10 +2202,10 @@ again:
 	 * A folio that cannot zswap can only use a real device; skip the
 	 * scan when none has room.  The failure is still reported below.
 	 */
-	if (may_zswap || real_swap_has_room()) {
+	if (may_zswap || real_swap_has_room(may_enter_fs)) {
 		local_lock(&percpu_swap_cluster.lock);
-		if (!swap_alloc_fast(folio, may_zswap))
-			swap_alloc_slow(folio, may_zswap);
+		if (!swap_alloc_fast(folio, may_zswap, may_enter_fs))
+			swap_alloc_slow(folio, may_zswap, may_enter_fs);
 		local_unlock(&percpu_swap_cluster.lock);
 	}
 
@@ -2212,7 +2249,7 @@ failed:
 	 * The folio can only use a real device and none has room; splitting
 	 * cannot help.
 	 */
-	if (!may_zswap && !real_swap_has_room())
+	if (!may_zswap && !real_swap_has_room(may_enter_fs))
 		return -ENOMEM;
 
 	return order ? -E2BIG : -ENOMEM;
@@ -2640,7 +2677,7 @@ swp_entry_t swap_alloc_hibernation_slot(int type)
 			swap_cluster_unlock(ci);
 	}
 	if (!offset)
-		offset = cluster_alloc_swap_entry(si, NULL, 0, false);
+		offset = cluster_alloc_swap_entry(si, NULL, 0, true, false);
 	local_unlock(&percpu_swap_cluster.lock);
 	if (offset)
 		entry = swp_entry(si->type, offset);
@@ -4691,7 +4728,7 @@ static unsigned long xswap_alloc_slot_local(struct swap_info_struct *si,
 		}
 	}
 	if (offset == SWAP_ENTRY_INVALID)
-		offset = cluster_alloc_swap_entry(si, NULL, order, true);
+		offset = cluster_alloc_swap_entry(si, NULL, order, true, true);
 	local_unlock(&percpu_swap_cluster.lock);
 
 	return offset;

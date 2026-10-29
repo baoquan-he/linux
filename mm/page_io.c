@@ -269,6 +269,13 @@ int swap_writeout(struct swap_io_ctx *ctx, struct folio *folio)
 					   ctx->may_enter_fs);
 		if (!phys.val) {
 			folio_mark_dirty(folio);
+			/*
+			 * No contiguous slot range: split instead of activating a
+			 * large folio over and over.  Only reclaim can take
+			 * the pieces back.
+			 */
+			if (folio_test_large(folio) && ctx->can_split)
+				return SWAP_WRITEOUT_SPLIT;
 			return AOP_WRITEPAGE_ACTIVATE;
 		}
 

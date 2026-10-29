@@ -29,6 +29,7 @@ struct swap_io_ctx {
 	bool			in_thrashing;
 	unsigned long		in_memstall;
 	bool			may_enter_fs;	/* this context may enter the fs */
+	bool			can_split;	/* caller can handle a split folio */
 };
 
 /*
