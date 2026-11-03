@@ -581,6 +581,7 @@ static inline void mem_cgroup_swap_put(unsigned short id,
 long mem_cgroup_get_folio_swap_margin(const struct folio *folio);
 long mem_cgroup_get_nr_swap_pages(const struct mem_cgroup *memcg);
 bool mem_cgroup_swap_full(const struct folio *folio);
+bool mem_cgroup_swap_memsw_accounted(void);
 #else
 static inline bool mem_cgroup_swap_get(struct folio *folio, unsigned short *id)
 {
@@ -621,6 +622,11 @@ static inline long mem_cgroup_get_nr_swap_pages(const struct mem_cgroup *memcg)
 static inline bool mem_cgroup_swap_full(const struct folio *folio)
 {
 	return vm_swap_full();
+}
+
+static inline bool mem_cgroup_swap_memsw_accounted(void)
+{
+	return false;
 }
 #endif
 

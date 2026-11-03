@@ -6207,6 +6207,12 @@ void __mem_cgroup_swap_put(unsigned short id, unsigned int nr_pages)
 	rcu_read_unlock();
 }
 
+/* Cgroup v1 keeps the swap charge on the slot; v2 keeps it on the backing. */
+bool mem_cgroup_swap_memsw_accounted(void)
+{
+	return do_memsw_account();
+}
+
 long mem_cgroup_get_nr_swap_pages(const struct mem_cgroup *memcg)
 {
 	long nr_swap_pages;

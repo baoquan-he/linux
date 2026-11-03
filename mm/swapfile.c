@@ -2417,13 +2417,12 @@ put_out:
 }
 
 /*
- * An xswap entry was not charged at allocation, so there is nothing to
- * uncharge here and only the owner refs go.  Its backing, if any, was
- * uncharged when it was released.
+ * v2 charges the physical backing, not the xswap slot, so the backing
+ * release uncharged it. v1 keeps the memsw charge on the slot.
  */
 static void memcg_swap_free(unsigned short id, unsigned int nr, bool is_xswap)
 {
-	if (!is_xswap)
+	if (!is_xswap || mem_cgroup_swap_memsw_accounted())
 		mem_cgroup_swap_uncharge(id, nr);
 	mem_cgroup_swap_put(id, nr);
 }
@@ -3445,8 +3444,11 @@ static void xswap_release_slot_backend(struct swap_info_struct *si,
 	if (psi)
 		xswap_free_phys_slot(psi, entry, phys);
 
-	/* ci->lock is held here, so read the owner out of the swap table directly. */
-	if (id)
+	/*
+	 * ci->lock is held here, so read the owner out of the swap table
+	 * directly. v1 keeps the charge on the slot, so do not uncharge here.
+	 */
+	if (id && !mem_cgroup_swap_memsw_accounted())
 		mem_cgroup_swap_uncharge(id, 1);
 }
 
@@ -3678,10 +3680,10 @@ static int xswap_unuse_rmap(struct swap_info_struct *si, unsigned long offset)
 	folio_put(folio);
 
 	/*
-	 * Clear the record and uncharge under one lock. A concurrent slot
-	 * free then cannot uncharge twice or clear the id before we read it.
-	 * The mapped range cannot shrink while the device is pinned, so
-	 * @xoff still has a cluster here whenever @drop is set.
+	 * Clear the record and uncharge (v2) under one lock. A concurrent
+	 * slot free then cannot uncharge twice or clear the id before we
+	 * read it. The mapped range cannot shrink while the device is
+	 * pinned, so @xoff still has a cluster here whenever @drop is set.
 	 */
 	if (drop) {
 		xci = swap_cluster_lock(xsi, xoff);
@@ -3692,7 +3694,7 @@ static int xswap_unuse_rmap(struct swap_info_struct *si, unsigned long offset)
 			if (xswap_slot_backend(xci, slot).val == phys.val) {
 				id = xswap_entry_id(xci, slot);
 				WRITE_ONCE(xci->xs_table[slot], 0);
-				if (id)
+				if (id && !mem_cgroup_swap_memsw_accounted())
 					mem_cgroup_swap_uncharge(id, 1);
 			}
 			swap_cluster_unlock(xci);
@@ -5020,7 +5022,7 @@ static void __xswap_backend_unlink(swp_entry_t entry, swp_entry_t phys,
 				unsigned short id = xswap_entry_id(ci, slot);
 
 				WRITE_ONCE(xs[slot], 0);
-				if (id)
+				if (id && !mem_cgroup_swap_memsw_accounted())
 					mem_cgroup_swap_uncharge(id, 1);
 			}
 			swap_cluster_unlock(ci);
